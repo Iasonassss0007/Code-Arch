@@ -398,9 +398,10 @@ fn run_query(command: &Commands) -> i32 {
                 }
             };
             let index = query::parse_imports(&text);
+            let analyzed = query::analyzed_paths(&dir);
             let hits = query::importers(&index, &target, depth.map(|d| d as usize));
             if hits.is_empty() {
-                eprintln!("{}", query::importers_miss(&index, &target, fresh.is_stale()));
+                eprintln!("{}", query::importers_miss_with(&index, &analyzed, &target, fresh.is_stale()));
                 eprintln!("{}", fresh.summary_line());
                 if *json {
                     println!("{}", query::importers_json_with(&target, &hits, &fresh.to_json()));
@@ -441,9 +442,10 @@ fn run_query(command: &Commands) -> i32 {
                 }
             };
             let index = query::parse_imports(&text);
+            let analyzed = query::analyzed_paths(&dir);
             let hits = query::deps(&index, &target);
             if hits.is_empty() {
-                eprintln!("{}", query::deps_miss(&index, &target));
+                eprintln!("{}", query::deps_miss_with(&index, &analyzed, &target));
                 eprintln!("{}", fresh.summary_line());
                 if *json {
                     println!("{}", query::deps_json_with(&target, &hits, &fresh.to_json()));
@@ -493,7 +495,7 @@ fn run_query(command: &Commands) -> i32 {
                 let normalized = query::normalize_route_path(raw_path);
                 let matches = query::callers_for_path(&index, raw_path);
                 if matches.is_empty() {
-                    eprintln!("no route in the index matches path '{normalized}'");
+                    eprintln!("{}", query::callers_path_miss(&index, raw_path, fresh.is_stale()));
                     eprintln!("{}", fresh.summary_line());
                     if *json {
                         println!(

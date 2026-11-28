@@ -120,12 +120,43 @@ pub fn collect_cached(
     root: &Path,
     files: &mut HashMap<String, StoredFile>,
 ) -> Result<Inventory> {
+    let mut configs = HashMap::new();
+    let mut unreadable = HashMap::new();
+    collect_inner(root, files, &mut configs, &mut unreadable)
+}
+
+/// Single-walk inventory that updates `store.files`, `store.configs`, and
+/// `store.unreadable` together, avoiding a second repository walk for
+/// freshness config stats.
+pub fn collect_with_store(root: &Path, store: &mut crate::cache::Store) -> Result<Inventory> {
+    let mut configs = HashMap::new();
+    let mut unreadable = HashMap::new();
+    let inv = collect_inner(root, &mut store.files, &mut configs, &mut unreadable)?;
+    store.configs = configs
+        .into_iter()
+        .map(|(path, (mtime_ns, size))| (path, crate::cache::ConfigStat { mtime_ns, size }))
+        .collect();
+    store.unreadable = unreadable
+        .into_iter()
+        .map(|(path, (mtime_ns, size))| (path, crate::cache::ConfigStat { mtime_ns, size }))
+        .collect();
+    Ok(inv)
+}
+
+fn collect_inner(
+    root: &Path,
+    files: &mut HashMap<String, StoredFile>,
+    configs: &mut HashMap<String, (u64, u64)>,
+    unreadable: &mut HashMap<String, (u64, u64)>,
+) -> Result<Inventory> {
     let root = canonical_root(root)?;
 
     let mut stats = ExcludeStats::default();
     let mut analyzed: Vec<FileRecord> = Vec::new();
     let mut skipped: Vec<FileRecord> = Vec::new();
     let mut manifests: Vec<String> = Vec::new();
+    let mut tsconfigs: Vec<PathBuf> = Vec::new();
+    let mut local_packages: HashMap<String, String> = HashMap::new();
     let mut read_stats = (0usize, 0usize); // (stat-hits, disk reads)
 
     let walker = build_walker(&root);
@@ -144,16 +175,6 @@ pub fn collect_cached(
         }
 
         let abs = entry.path().to_path_buf();
-        let Some(language) = Language::from_path(&abs) else {
-            if entry.file_name() == "package.json"
-                && let Ok(r) = abs.strip_prefix(&root)
-            {
-                manifests.push(r.to_string_lossy().replace('\\', "/"));
-            }
-            stats.non_supported += 1;
-            continue;
-        };
-
         let rel = match abs.strip_prefix(&root) {
             Ok(r) => r.to_string_lossy().replace('\\', "/"),
             Err(_) => continue,
@@ -167,16 +188,40 @@ pub fn collect_cached(
             }
         };
         let bytes = meta.len();
+        let file_mtime = mtime_ns(&meta);
+
+        if tracked_config(&rel) {
+            configs.insert(rel.clone(), (file_mtime.unwrap_or(0), bytes));
+            let base = rel.rsplit('/').next().unwrap_or(&rel);
+            if base == "tsconfig.json" || base == "jsconfig.json" {
+                tsconfigs.push(abs.clone());
+            }
+            if base == "package.json"
+                && let Some(name) = package_name(&abs)
+            {
+                let dir = rel
+                    .rsplit_once('/')
+                    .map(|(d, _)| d.to_string())
+                    .unwrap_or_default();
+                local_packages.insert(name, dir);
+            }
+        }
+
+        let Some(language) = Language::from_path(&abs) else {
+            if entry.file_name() == "package.json" {
+                manifests.push(rel);
+            }
+            stats.non_supported += 1;
+            continue;
+        };
 
         if bytes > MAX_SOURCE_BYTES {
             stats.too_large += 1;
             continue;
         }
 
-        let mtime_ns = mtime_ns(&meta);
-
         // Warm cache: same stat signature reuses everything without reading.
-        if let (Some(mtime), Some(stored)) = (mtime_ns, files.get(&rel)) {
+        if let (Some(mtime), Some(stored)) = (file_mtime, files.get(&rel)) {
             if stored.mtime_ns == mtime && stored.size == bytes {
                 let record = FileRecord {
                     id: 0, // assigned below
@@ -202,6 +247,7 @@ pub fn collect_cached(
             Ok(t) => t,
             Err(_) => {
                 stats.unreadable += 1;
+                unreadable.insert(rel, (file_mtime.unwrap_or(0), bytes));
                 continue;
             }
         };
@@ -221,7 +267,7 @@ pub fn collect_cached(
         files
             .entry(rel.clone())
             .and_modify(|e| {
-                e.mtime_ns = mtime_ns.unwrap_or(0);
+                e.mtime_ns = file_mtime.unwrap_or(0);
                 e.size = bytes;
                 e.hash = hash.clone();
                 e.loc = loc;
@@ -229,7 +275,7 @@ pub fn collect_cached(
                 e.language = language;
             })
             .or_insert_with(|| StoredFile {
-                mtime_ns: mtime_ns.unwrap_or(0),
+                mtime_ns: file_mtime.unwrap_or(0),
                 size: bytes,
                 hash,
                 loc,
@@ -253,6 +299,22 @@ pub fn collect_cached(
             analyzed.push(record);
         } else {
             skipped.push(record);
+        }
+    }
+
+    for file in tsconfigs {
+        for extra in crate::profile::in_repo_extends(&root, &file, &local_packages) {
+            let Ok(rel_path) = extra.strip_prefix(&root) else {
+                continue;
+            };
+            let rel = rel_path.to_string_lossy().replace('\\', "/");
+            if configs.contains_key(&rel) {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&extra) else {
+                continue;
+            };
+            configs.insert(rel, (mtime_ns(&meta).unwrap_or(0), meta.len()));
         }
     }
 

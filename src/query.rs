@@ -160,17 +160,52 @@ pub fn normalize_target(repo: &Path, raw: &str) -> Result<String, String> {
         let canon_repo = repo
             .canonicalize()
             .map_err(|e| format!("cannot resolve repository '{}': {e}", repo.display()))?;
-        let canon_p = Path::new(rel)
-            .canonicalize()
-            .map_err(|_| format!("cannot resolve path '{raw}': not found or inaccessible"))?;
-        return canon_p.strip_prefix(&canon_repo).map_err(|_| format!("path '{raw}' is outside the repository")).map(|r| {
-            r.components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/")
-        });
+        let canon_p = canonicalize_or_ancestor(p)
+            .ok_or_else(|| format!("cannot resolve path '{raw}': not found or inaccessible"))?;
+        return canon_p
+            .strip_prefix(&canon_repo)
+            .map_err(|_| format!("path '{raw}' is outside the repository"))
+            .map(|r| {
+                r.components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            });
     }
     lexical_rel(rel).ok_or_else(|| format!("path '{raw}' is outside the repository"))
+}
+
+/// Canonicalize `path` when it exists; if it was deleted/renamed, canonicalize
+/// the deepest existing ancestor and lexically append the remaining segments.
+fn canonicalize_or_ancestor(path: &Path) -> Option<std::path::PathBuf> {
+    if let Ok(c) = path.canonicalize() {
+        return Some(c);
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(mut base) = parent.canonicalize() {
+            for seg in tail.into_iter().rev() {
+                if seg == "." {
+                    continue;
+                }
+                if seg == ".." {
+                    if !base.pop() {
+                        return None;
+                    }
+                } else {
+                    base.push(seg);
+                }
+            }
+            return Some(base);
+        }
+        cur = parent;
+    }
+    None
 }
 
 /// Lexically clean a repo-relative path: drop `.`, resolve `..`, reject an
@@ -242,9 +277,47 @@ fn importers_value(target: &str, hits: &[(String, usize)]) -> serde_json::Value 
     })
 }
 
+/// Analyzed paths recorded in `cache/manifest.json` (empty when absent).
+/// Used to distinguish analyzed zero-edge files (e.g. standalone entry points)
+/// from paths that are genuinely absent from the index.
+pub fn analyzed_paths(dir: &Path) -> BTreeSet<String> {
+    crate::cache::Manifest::load(dir)
+        .map(|m| m.analyzed.into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// Build the forward adjacency map (`importer -> sorted imported files`) once
+/// from a reverse import index, for O(1) `deps` lookups in long-lived servers.
+pub fn forward_index(index: &BTreeMap<String, Vec<String>>) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (target, importers) in index {
+        for importer in importers {
+            out.entry(importer.clone()).or_default().push(target.clone());
+        }
+    }
+    for deps in out.values_mut() {
+        deps.sort();
+        deps.dedup();
+    }
+    out
+}
+
 pub fn importers_miss(index: &BTreeMap<String, Vec<String>>, target: &str, stale: bool) -> String {
+    importers_miss_with(index, &BTreeSet::new(), target, stale)
+}
+
+pub fn importers_miss_with(
+    index: &BTreeMap<String, Vec<String>>,
+    analyzed: &BTreeSet<String>,
+    target: &str,
+    stale: bool,
+) -> String {
     if !path_in_index(index, target) {
-        return not_in_index(index, target);
+        if analyzed.contains(target) {
+            let suffix = if stale { ", or the index is stale" } else { "" };
+            return format!("no importers for '{target}': nothing imports it{suffix}");
+        }
+        return not_in_index_with(index, analyzed, target);
     }
     let reasons = if stale {
         "nothing imports it, it was not analyzed, or the index is stale"
@@ -286,10 +359,18 @@ pub fn deps_json_with(file: &str, paths: &[String], freshness: &serde_json::Valu
 }
 
 pub fn deps_miss(index: &BTreeMap<String, Vec<String>>, target: &str) -> String {
-    if path_in_index(index, target) {
+    deps_miss_with(index, &BTreeSet::new(), target)
+}
+
+pub fn deps_miss_with(
+    index: &BTreeMap<String, Vec<String>>,
+    analyzed: &BTreeSet<String>,
+    target: &str,
+) -> String {
+    if path_in_index(index, target) || analyzed.contains(target) {
         format!("no dependencies for '{target}'")
     } else {
-        not_in_index(index, target)
+        not_in_index_with(index, analyzed, target)
     }
 }
 
@@ -297,17 +378,30 @@ fn path_in_index(index: &BTreeMap<String, Vec<String>>, target: &str) -> bool {
     index.contains_key(target) || index.values().any(|importers| importers.iter().any(|p| p == target))
 }
 
-fn not_in_index(index: &BTreeMap<String, Vec<String>>, target: &str) -> String {
+fn not_in_index_with(
+    index: &BTreeMap<String, Vec<String>>,
+    analyzed: &BTreeSet<String>,
+    target: &str,
+) -> String {
     let mut msg = format!("'{target}' is not in the index");
-    let suggestions = suggest_paths(index, target);
+    let suggestions = suggest_paths_with(index, analyzed, target);
     if !suggestions.is_empty() {
         msg.push_str(&format!("; similar indexed paths: {}", suggestions.join(", ")));
     }
     msg
 }
 
-/// Up to 5 indexed paths containing `query` (case-insensitive), in path order.
+/// Up to 5 indexed paths matching `query` (case-insensitive substring first,
+/// falling back to filename stem match for wrong extensions/prefixes).
 pub fn suggest_paths(index: &BTreeMap<String, Vec<String>>, query: &str) -> Vec<String> {
+    suggest_paths_with(index, &BTreeSet::new(), query)
+}
+
+fn suggest_paths_with(
+    index: &BTreeMap<String, Vec<String>>,
+    analyzed: &BTreeSet<String>,
+    query: &str,
+) -> Vec<String> {
     let q = query.to_lowercase();
     if q.is_empty() {
         return Vec::new();
@@ -319,7 +413,34 @@ pub fn suggest_paths(index: &BTreeMap<String, Vec<String>>, query: &str) -> Vec<
             paths.insert(importer.as_str());
         }
     }
-    paths.into_iter().filter(|p| p.to_lowercase().contains(&q)).take(5).map(str::to_string).collect()
+    for p in analyzed {
+        paths.insert(p.as_str());
+    }
+    let mut out: Vec<String> = paths
+        .iter()
+        .filter(|p| p.to_lowercase().contains(&q))
+        .take(5)
+        .map(|s| (*s).to_string())
+        .collect();
+    if out.len() < 5 {
+        let q_stem = file_stem_lower(&q);
+        if q_stem.len() >= 2 {
+            for p in &paths {
+                if out.len() >= 5 {
+                    break;
+                }
+                if file_stem_lower(&p.to_lowercase()) == q_stem && !out.iter().any(|x| x == *p) {
+                    out.push((*p).to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn file_stem_lower(path: &str) -> &str {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    base.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(base)
 }
 
 pub fn normalize_route_path(path: &str) -> String {
@@ -346,7 +467,74 @@ pub fn callers_for_path(
             }
         }
     }
-    by_route.remove(want.as_str()).unwrap_or_default()
+    if let Some(exact) = by_route.remove(want.as_str()) {
+        return exact;
+    }
+    // Fall back to static route segments (handles `/api/users/42`,
+    // `/users/:id/notes`, or a leading mount prefix like `api/tags`).
+    let segs = crate::parse::route_segments(&want);
+    if segs.is_empty() {
+        return Vec::new();
+    }
+    let joined = segs.join("/");
+    if let Some(hit) = by_route.remove(joined.as_str()) {
+        return hit;
+    }
+    if segs.len() > 1 {
+        let without_mount = segs[1..].join("/");
+        if let Some(hit) = by_route.remove(without_mount.as_str()) {
+            return hit;
+        }
+    }
+    Vec::new()
+}
+
+/// Up to 5 indexed route paths sharing a substring or segment with `path`.
+pub fn suggest_routes(index: &BTreeMap<String, Vec<RouteEntry>>, path: &str) -> Vec<String> {
+    let want = normalize_route_path(path).to_lowercase();
+    if want.is_empty() {
+        return Vec::new();
+    }
+    let segs: Vec<String> = crate::parse::route_segments(&want)
+        .into_iter()
+        .map(|s| s.to_lowercase())
+        .collect();
+    let mut routes: BTreeSet<&str> = BTreeSet::new();
+    for entries in index.values() {
+        for entry in entries {
+            for r in &entry.routes {
+                routes.insert(r.as_str());
+            }
+        }
+    }
+    let mut out: Vec<String> = routes
+        .iter()
+        .filter(|r| {
+            let low = r.to_lowercase();
+            low.contains(&want) || (!segs.is_empty() && segs.iter().any(|s| low.contains(s.as_str())))
+        })
+        .take(5)
+        .map(|s| (*s).to_string())
+        .collect();
+    out.sort();
+    out
+}
+
+pub fn callers_path_miss(
+    index: &BTreeMap<String, Vec<RouteEntry>>,
+    path: &str,
+    stale: bool,
+) -> String {
+    let normalized = normalize_route_path(path);
+    let mut reason = format!("no route in the index matches path '{normalized}'");
+    let suggestions = suggest_routes(index, path);
+    if !suggestions.is_empty() {
+        reason.push_str(&format!("; similar indexed routes: {}", suggestions.join(", ")));
+    }
+    if stale {
+        reason.push_str("; the index is stale, so the route may be new");
+    }
+    reason
 }
 
 pub fn callers_miss(index: &BTreeMap<String, Vec<RouteEntry>>, view: &str, stale: bool) -> String {

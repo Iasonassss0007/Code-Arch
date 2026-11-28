@@ -38,6 +38,8 @@ struct LightStore {
     files: HashMap<String, LightFile>,
     #[serde(default)]
     configs: HashMap<String, LightFile>,
+    #[serde(default)]
+    unreadable: HashMap<String, LightFile>,
 }
 
 #[derive(serde::Deserialize)]
@@ -49,18 +51,31 @@ struct LightFile {
 type SigMap = HashMap<String, (u64, u64)>;
 
 fn stored_stats(dir: &Path) -> Option<(SigMap, SigMap)> {
+    // Prefer the lightweight manifest sidecar over deserializing the full AST store.
+    if let Some(manifest) = cache::Manifest::load(dir) {
+        let to_sig = |map: std::collections::BTreeMap<String, cache::ConfigStat>| -> SigMap {
+            map.into_iter()
+                .map(|(path, f)| (path, (f.mtime_ns, f.size)))
+                .collect()
+        };
+        return Some((to_sig(manifest.files), to_sig(manifest.configs)));
+    }
     let text = std::fs::read_to_string(dir.join("cache").join("store.json")).ok()?;
     let store: LightStore = serde_json::from_str(&text).ok()?;
-    if store.version != cache::FORMAT || store.files.is_empty() {
+    if store.version != cache::FORMAT || (store.files.is_empty() && store.unreadable.is_empty()) {
         return None;
     }
-    let file_sig = |files: HashMap<String, LightFile>| {
+    let file_sig = |files: HashMap<String, LightFile>| -> SigMap {
         files
             .into_iter()
             .map(|(path, f)| (path, (f.mtime_ns, f.size)))
             .collect()
     };
-    Some((file_sig(store.files), file_sig(store.configs)))
+    let mut sources = file_sig(store.files);
+    for (path, f) in store.unreadable {
+        sources.entry(path).or_insert((f.mtime_ns, f.size));
+    }
+    Some((sources, file_sig(store.configs)))
 }
 
 fn changed_paths(stored: &SigMap, current: &SigMap) -> Vec<String> {
@@ -106,9 +121,59 @@ pub fn rebuild(repo: &Path, dir: &Path) -> anyhow::Result<()> {
     crate::run(&opts).map(|_| ())
 }
 
+struct RebuildLock {
+    path: std::path::PathBuf,
+}
+
+impl Drop for RebuildLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Best-effort advisory lock preventing concurrent MCP sessions from running
+/// duplicate full rebuilds against the same cache directory simultaneously.
+fn acquire_rebuild_lock(dir: &Path) -> Option<RebuildLock> {
+    let cache_dir = dir.join("cache");
+    if std::fs::create_dir_all(&cache_dir).is_err() {
+        return None;
+    }
+    let lock_path = cache_dir.join(".rebuild.lock");
+    for _ in 0..40 {
+        match std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            Ok(_) => return Some(RebuildLock { path: lock_path }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Reap stale lock left behind by a crashed process (> 60s old).
+                if let Ok(meta) = std::fs::metadata(&lock_path)
+                    && let Ok(modified) = meta.modified()
+                    && std::time::SystemTime::now()
+                        .duration_since(modified)
+                        .is_ok_and(|age| age.as_secs() > 60)
+                {
+                    let _ = std::fs::remove_file(&lock_path);
+                    continue;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 pub fn resolve(repo: &Path, dir: &Path, allow_rebuild: bool) -> Freshness {
     let mut found = check(repo, dir);
     if !allow_rebuild || found.state == State::Fresh {
+        return found;
+    }
+    let _lock = acquire_rebuild_lock(dir);
+    // Another concurrent caller may have finished rebuilding while we waited.
+    found = check(repo, dir);
+    if found.state == State::Fresh {
         return found;
     }
     match rebuild(repo, dir) {
@@ -470,12 +535,24 @@ mod tests {
     fn old_cache_without_config_stats_is_unknown() {
         let fx = Fixture::new("old-cache");
         fx.index();
+        let _ = std::fs::remove_file(fx.dir.join("cache").join("manifest.json"));
         let path = fx.dir.join("cache").join("store.json");
-        let text = std::fs::read_to_string(&path).unwrap().replace("\"version\":11", "\"version\":10");
+        let cur = format!("\"version\":{}", cache::FORMAT);
+        let old = format!("\"version\":{}", cache::FORMAT - 1);
+        let text = std::fs::read_to_string(&path).unwrap().replace(&cur, &old);
         std::fs::write(&path, text).unwrap();
         let f = check(&fx.repo, &fx.dir);
         assert_eq!(f.state, State::Unknown);
         assert!(f.summary_line().contains("freshness unknown"));
+    }
+
+    #[test]
+    fn non_utf8_source_file_does_not_loop_stale() {
+        let fx = Fixture::new("non-utf8");
+        std::fs::write(fx.repo.join("src/latin1.js"), [0x2f, 0x2f, 0x20, 0xff, 0xfe, 0x0a]).unwrap();
+        fx.index();
+        let f = check(&fx.repo, &fx.dir);
+        assert_eq!(f.state, State::Fresh, "unreadable file must not pin index stale: {:?}", f.changed);
     }
 
     #[test]

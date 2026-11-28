@@ -197,6 +197,14 @@ pub struct RouteLink {
 /// Measured on paperless-ngx against the xlang oracle, precision 0.98 and
 /// recall 1.00 over 43 views (one false positive: that `logo` component).
 pub fn route_join(inv: &Inventory, parsed: &[FileParse]) -> Vec<RouteLink> {
+    route_join_with_imports(inv, parsed, &[])
+}
+
+pub fn route_join_with_imports(
+    inv: &Inventory,
+    parsed: &[FileParse],
+    import_edges: &[(FileId, FileId)],
+) -> Vec<RouteLink> {
     let routes: Vec<(FileId, &crate::parse::Route)> = parsed
         .iter()
         .filter(|p| inv.get(p.file).language.is_python())
@@ -246,6 +254,23 @@ pub fn route_join(inv: &Inventory, parsed: &[FileParse]) -> Vec<RouteLink> {
         }
     }
     let mut http: HashSet<FileId> = ts.iter().filter(|p| p.http).map(|p| p.file).collect();
+    // Propagate `http` one hop from thin HTTP client wrapper modules (e.g.
+    // `lib/api.ts` wrapping `fetch`/`axios.create`) to TS/JS modules importing
+    // them. Restricting to generic client wrappers avoids pulling UI components
+    // that import domain services like `tag.service.ts` into direct callers.
+    let wrappers: HashSet<FileId> = ts
+        .iter()
+        .filter(|p| p.http && is_http_wrapper(inv.get(p.file).rel.as_str(), p))
+        .map(|p| p.file)
+        .collect();
+    if !wrappers.is_empty() {
+        let non_test_ts: HashSet<FileId> = ts.iter().map(|p| p.file).collect();
+        for &(from, to) in import_edges {
+            if wrappers.contains(&to) && non_test_ts.contains(&from) {
+                http.insert(from);
+            }
+        }
+    }
     loop {
         let before = http.len();
         for p in &ts {
@@ -331,6 +356,30 @@ pub fn route_join(inv: &Inventory, parsed: &[FileParse]) -> Vec<RouteLink> {
         .collect();
     out.sort_by(|a, b| (a.view_file, &a.view).cmp(&(b.view_file, &b.view)));
     out
+}
+
+/// True when an HTTP-sending module looks like a shared client wrapper
+/// (`lib/api.ts`, `utils/http.ts`, `axios-client.ts`) rather than a domain
+/// service with its own endpoint strings.
+fn is_http_wrapper(rel: &str, parsed: &FileParse) -> bool {
+    if !parsed.urls.is_empty() {
+        return false;
+    }
+    if parsed.url_segments.len() <= 2 {
+        return true;
+    }
+    let stem = rel
+        .rsplit('/')
+        .next()
+        .unwrap_or(rel)
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        stem.as_str(),
+        "api" | "http" | "client" | "request" | "fetch" | "axios" | "apiclient" | "httpclient"
+    )
 }
 
 /// Most-specific-wins within one file: key K is shadowed when at least one

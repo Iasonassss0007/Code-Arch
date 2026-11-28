@@ -259,18 +259,23 @@ pub fn resolve_all(
     out
 }
 
+fn strip_spec_query(spec: &str) -> &str {
+    spec.split('?').next().unwrap_or(spec)
+}
+
 fn resolve_one(
     spec: &str,
     from_dir: &str,
     mappings: &PathMappings,
     index: &FileIndex,
 ) -> Option<FileId> {
-    if spec.starts_with('.') {
-        let joined = join_relative(from_dir, spec);
+    let clean = strip_spec_query(spec);
+    if clean.starts_with('.') {
+        let joined = join_relative(from_dir, clean);
         return lookup(&joined, index);
     }
 
-    resolve_bare(spec, from_dir, mappings, index)
+    resolve_bare(clean, from_dir, mappings, index)
 }
 
 /// Alias table and baseUrl lookup for a non-relative specifier. Called twice
@@ -282,6 +287,7 @@ fn resolve_bare(
     mappings: &PathMappings,
     index: &FileIndex,
 ) -> Option<FileId> {
+    let spec = strip_spec_query(spec);
     if spec.starts_with('#') {
         return resolve_hash_import(spec, from_dir, mappings, index);
     }
@@ -346,19 +352,33 @@ fn scope_covers(dir: &str, from_dir: &str) -> bool {
         || from_dir.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
 }
 
+fn alias_specificity(pattern: &str) -> (u8, usize, usize) {
+    match pattern.split_once('*') {
+        // Exact match beats any wildcard; among wildcards, longer static prefix
+        // wins first (matching `tsc` resolution), then longer static suffix.
+        None => (1, pattern.len(), 0),
+        Some((pre, suf)) => (0, pre.len(), suf.len()),
+    }
+}
+
 fn paths_hit(
     paths: &[(String, Vec<String>)],
     spec: &str,
     index: &FileIndex,
     skip: &[&str],
 ) -> Option<FileId> {
-    for (pattern, targets) in paths {
+    let mut matches: Vec<((u8, usize, usize), usize, String, &[String])> = Vec::new();
+    for (idx, (pattern, targets)) in paths.iter().enumerate() {
         if skip.contains(&pattern.as_str()) {
             continue;
         }
         let Some(tail) = match_alias(pattern, spec) else {
             continue;
         };
+        matches.push((alias_specificity(pattern), idx, tail, targets.as_slice()));
+    }
+    matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, _, tail, targets) in matches {
         for target in targets {
             let candidate = target.replace('*', &tail);
             if let Some(id) = lookup(&candidate, index) {
@@ -750,41 +770,139 @@ fn lookup(path: &str, index: &FileIndex) -> Option<FileId> {
 pub fn stitch_route_includes(inv: &Inventory, parsed: &mut [FileParse], package_dirs: &[String]) {
     let index = FileIndex::build(inv);
     let roots = python_roots(inv, package_dirs);
-    let originals: Vec<Vec<crate::parse::Route>> = parsed.iter().map(|p| p.routes.clone()).collect();
     let mut by_file: HashMap<FileId, usize> = HashMap::new();
     for (i, p) in parsed.iter().enumerate() {
         by_file.insert(p.file, i);
     }
-    for i in 0..parsed.len() {
-        if !inv.get(parsed[i].file).language.is_python() {
-            continue;
-        }
-        let includes = parsed[i].includes.clone();
-        let mut added = Vec::new();
-        for inc in includes {
-            let Some(to) = resolve_dotted(&inc.module, &roots, &index) else {
-                continue;
-            };
-            if to == parsed[i].file {
+
+    // 1. Multi-hop Django `include('pkg.urls')` stitching (fixpoint up to 8 hops).
+    for _pass in 0..8 {
+        let snapshot: Vec<Vec<crate::parse::Route>> =
+            parsed.iter().map(|p| p.routes.clone()).collect();
+        let mut changed = false;
+        for i in 0..parsed.len() {
+            if !inv.get(parsed[i].file).language.is_python() || parsed[i].includes.is_empty() {
                 continue;
             }
-            let Some(&j) = by_file.get(&to) else {
+            let includes = parsed[i].includes.clone();
+            let mut existing: HashSet<(Vec<String>, String)> = parsed[i]
+                .routes
+                .iter()
+                .map(|r| (r.segments.clone(), r.view.clone()))
+                .collect();
+            for inc in includes {
+                let Some(to) = resolve_dotted(&inc.module, &roots, &index) else {
+                    continue;
+                };
+                if to == parsed[i].file {
+                    continue;
+                }
+                let Some(&j) = by_file.get(&to) else {
+                    continue;
+                };
+                if !inv.get(parsed[j].file).language.is_python() {
+                    continue;
+                }
+                for route in &snapshot[j] {
+                    let mut segments = inc.segments.clone();
+                    segments.extend(route.segments.iter().cloned());
+                    if existing.insert((segments.clone(), route.view.clone())) {
+                        parsed[i].routes.push(crate::parse::Route {
+                            segments,
+                            view: route.view.clone(),
+                        });
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // 2. FastAPI `include_router` / Flask `register_blueprint` prefix mounts.
+    let mut additions: Vec<(usize, crate::parse::Route)> = Vec::new();
+    for i in 0..parsed.len() {
+        if !inv.get(parsed[i].file).language.is_python() || parsed[i].router_mounts.is_empty() {
+            continue;
+        }
+        let from_dir = inv.get(parsed[i].file).dir().to_string();
+        for mount in &parsed[i].router_mounts {
+            let Some(target_file) =
+                resolve_mounted_router(&parsed[i], &mount.target, &from_dir, &roots, &index)
+            else {
+                continue;
+            };
+            let Some(&j) = by_file.get(&target_file) else {
                 continue;
             };
             if !inv.get(parsed[j].file).language.is_python() {
                 continue;
             }
-            for route in &originals[j] {
-                let mut segments = inc.segments.clone();
+            for route in &parsed[j].routes {
+                let mut segments = mount.segments.clone();
                 segments.extend(route.segments.iter().cloned());
-                added.push(crate::parse::Route {
-                    segments,
-                    view: route.view.clone(),
-                });
+                additions.push((
+                    j,
+                    crate::parse::Route {
+                        segments,
+                        view: route.view.clone(),
+                    },
+                ));
             }
         }
-        parsed[i].routes.extend(added);
     }
+    for (j, route) in additions {
+        if !parsed[j].routes.contains(&route) {
+            parsed[j].routes.push(route);
+        }
+    }
+}
+
+/// Resolve the Python module defining a mounted router/blueprint identifier
+/// (`users` in `app.include_router(users.router, ...)` or `users_router` in
+/// `from .users import users_router`).
+fn resolve_mounted_router(
+    from: &FileParse,
+    target: &str,
+    from_dir: &str,
+    roots: &[String],
+    index: &FileIndex,
+) -> Option<FileId> {
+    let resolve_spec = |spec: &str| -> Option<FileId> {
+        if spec.starts_with('.') {
+            resolve_py_relative(spec, from_dir, index)
+        } else {
+            resolve_dotted(spec, roots, index).or_else(|| resolve_py_sibling(spec, from_dir, index))
+        }
+    };
+    // Case 1: `from .routes import users_router` -> py_members has `.routes.users_router`
+    // (if `users_router` is a submodule, that resolves directly; otherwise strip `.users_router`
+    // to get the defining module `.routes`).
+    for m in &from.py_members {
+        let suffix = format!(".{target}");
+        if let Some(module_spec) = m.specifier.strip_suffix(&suffix) {
+            if let Some(id) = resolve_spec(&m.specifier) {
+                return Some(id);
+            }
+            if !module_spec.is_empty()
+                && let Some(id) = resolve_spec(module_spec)
+            {
+                return Some(id);
+            }
+        }
+    }
+    // Case 2: `import app.users` or `from app import users` -> refs/py_members end with `target`.
+    for r in &from.refs {
+        let last = r.specifier.rsplit('.').next().unwrap_or(&r.specifier);
+        if last == target
+            && let Some(id) = resolve_spec(&r.specifier)
+        {
+            return Some(id);
+        }
+    }
+    None
 }
 
 /// `@/*` against `@/auth/login` yields `auth/login`.

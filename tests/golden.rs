@@ -594,3 +594,138 @@ fn setup_subcommand_writes_and_removes_mcp_config() {
             .unwrap();
     assert!(after["mcpServers"].get("codearch").is_none());
 }
+
+#[test]
+fn fastapi_router_prefixes_and_axios_or_api_wrapper_callers_connect() {
+    let scratch = Scratch::new("fastapi-wrapper");
+    write_file(
+        &scratch.path.join("backend/items.py"),
+        "from fastapi import APIRouter\nrouter = APIRouter(prefix='/items')\n@router.get('')\ndef list_items():\n    return []\n",
+    );
+    write_file(
+        &scratch.path.join("backend/main.py"),
+        "from fastapi import FastAPI\nfrom . import items\napp = FastAPI()\napp.include_router(items.router, prefix='/api/v1')\n",
+    );
+    write_file(
+        &scratch.path.join("frontend/lib/api.ts"),
+        "export const api = { get: (path: string) => fetch(path) };\n",
+    );
+    write_file(
+        &scratch.path.join("frontend/items.ts"),
+        "import { api } from './lib/api';\nexport function loadItems() { return api.get('/api/v1/items'); }\n",
+    );
+    write_file(
+        &scratch.path.join("frontend/axios_items.ts"),
+        "import axios from 'axios';\nexport function fetchItems() { return axios.get('/api/v1/items'); }\n",
+    );
+    index(&scratch.path);
+    let out = query(&scratch.path, &["callers", "list_items", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "fastapi callers: {}", stderr_text(&out));
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).expect("fastapi json");
+    let callers = json_callers(&val);
+    assert!(
+        callers.iter().any(|c| c == "frontend/items.ts"),
+        "wrapper caller missing: {val}"
+    );
+    assert!(
+        callers.iter().any(|c| c == "frontend/axios_items.ts"),
+        "axios.get caller missing: {val}"
+    );
+}
+
+#[test]
+fn multihop_django_include_stitches_nested_prefixes() {
+    let scratch = Scratch::new("django-multihop");
+    write_file(
+        &scratch.path.join("urls.py"),
+        "urlpatterns = [path('api/', include('sub.urls'))]\n",
+    );
+    write_file(
+        &scratch.path.join("sub/urls.py"),
+        "urlpatterns = [path('v2/', include('tags.urls'))]\n",
+    );
+    write_file(
+        &scratch.path.join("tags/urls.py"),
+        "urlpatterns = [path('labels/', LabelView.as_view())]\n",
+    );
+    write_file(
+        &scratch.path.join("tags/views.py"),
+        "class LabelView:\n    pass\n",
+    );
+    write_file(
+        &scratch.path.join("ui/labels.ts"),
+        "export function load() { return fetch('/api/v2/labels/'); }\n",
+    );
+    index(&scratch.path);
+    let out = query(&scratch.path, &["callers", "--path", "/api/v2/labels/42", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "multihop callers: {}", stderr_text(&out));
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).expect("multihop json");
+    assert!(
+        json_callers(&val).iter().any(|c| c == "ui/labels.ts"),
+        "multihop caller missing: {val}"
+    );
+}
+
+#[test]
+fn vite_tsconfig_references_query_suffixes_and_longest_prefix_paths_resolve() {
+    let scratch = Scratch::new("vite-refs");
+    write_file(
+        &scratch.path.join("tsconfig.json"),
+        r#"{"files":[],"references":[{"path":"./tsconfig.app.json"}]}"#,
+    );
+    write_file(
+        &scratch.path.join("tsconfig.app.json"),
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"],"@/ui/*":["./src/design/*"]}}}"#,
+    );
+    write_file(&scratch.path.join("src/design/button.ts"), "export const Btn = 1;\n");
+    write_file(&scratch.path.join("src/ui/button.ts"), "export const Wrong = 0;\n");
+    write_file(&scratch.path.join("src/worker.ts"), "export const w = 1;\n");
+    write_file(
+        &scratch.path.join("src/app.ts"),
+        "import { Btn } from '@/ui/button';\nimport W from './worker?worker';\nexport { Btn, W };\n",
+    );
+    index(&scratch.path);
+
+    let btn = query(&scratch.path, &["importers", "src/design/button.ts"]);
+    assert_eq!(btn.stdout, b"1  src/app.ts\n", "longest prefix alias should win");
+    let worker = query(&scratch.path, &["importers", "src/worker.ts"]);
+    assert_eq!(worker.stdout, b"1  src/app.ts\n", "?worker suffix should resolve");
+}
+
+#[test]
+fn zero_edge_entry_file_and_deleted_absolute_path_report_cleanly() {
+    let scratch = Scratch::new("zero-edge");
+    write_file(&scratch.path.join("src/page.tsx"), "export default function Page() { return null; }\n");
+    write_file(&scratch.path.join("src/util.ts"), "export const x = 1;\n");
+    write_file(&scratch.path.join("src/main.ts"), "import { x } from './util';\nconsole.log(x);\n");
+    index(&scratch.path);
+
+    let zero_imp = query(&scratch.path, &["importers", "src/page.tsx"]);
+    assert_eq!(zero_imp.status.code(), Some(0));
+    let imp_err = stderr_text(&zero_imp);
+    assert!(
+        imp_err.contains("no importers for 'src/page.tsx': nothing imports it"),
+        "zero-edge analyzed file should not say not in index: {imp_err}"
+    );
+    let zero_dep = query(&scratch.path, &["deps", "src/page.tsx"]);
+    let dep_err = stderr_text(&zero_dep);
+    assert!(
+        dep_err.contains("no dependencies for 'src/page.tsx'"),
+        "zero-edge deps miss: {dep_err}"
+    );
+
+    // Stem suggestion for wrong extension:
+    let wrong_ext = query(&scratch.path, &["importers", "src/page.ts"]);
+    let ext_err = stderr_text(&wrong_ext);
+    assert!(
+        ext_err.contains("similar indexed paths:") && ext_err.contains("src/page.tsx"),
+        "stem suggestion missing: {ext_err}"
+    );
+
+    // Absolute path to a deleted file still normalizes and answers from the index:
+    let deleted = scratch.path.join("src/util.ts");
+    std::fs::remove_file(&deleted).unwrap();
+    let del_out = query(&scratch.path, &["importers", &deleted.to_string_lossy()]);
+    assert_eq!(del_out.status.code(), Some(0), "deleted abs path exit: {}", stderr_text(&del_out));
+    assert_eq!(del_out.stdout, b"1  src/main.ts\n");
+}

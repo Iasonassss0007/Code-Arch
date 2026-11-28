@@ -250,9 +250,7 @@ fn write_indexes(
 }
 
 fn write_atomic(path: &std::path::Path, text: &str) -> Result<()> {
-    let tmp = path.with_extension("md.tmp");
-    std::fs::write(&tmp, text).with_context(|| format!("cannot write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("cannot write {}", path.display()))
+    cache::write_atomic(path, text)
 }
 
 fn unresolved_pairs(inv: &inventory::Inventory, res: &resolve::Resolution) -> Vec<(String, String)> {
@@ -288,14 +286,7 @@ pub fn run(opts: &Options) -> Result<RunReport> {
         .unwrap_or_else(|| root.join(".codearch"));
     let mut store = cache::Store::load(&dir);
     timer.done("cache-load");
-    let inv = inventory::collect_cached(&root, &mut store.files)?;
-    if let Ok(snap) = inventory::stat_snapshot(&root) {
-        store.configs = snap
-            .configs
-            .into_iter()
-            .map(|(path, (mtime_ns, size))| (path, cache::ConfigStat { mtime_ns, size }))
-            .collect();
-    }
+    let inv = inventory::collect_with_store(&root, &mut store)?;
     timer.done("inventory");
     if inv.is_empty() {
         anyhow::bail!(
@@ -325,7 +316,7 @@ pub fn run(opts: &Options) -> Result<RunReport> {
     // differs and the map says which kind it fused.
     let contracts = contract::join(&inv, &parsed);
     let semantic_contracts = contract::semantic_join(&inv, &parsed);
-    let route_links = contract::route_join(&inv, &parsed);
+    let route_links = contract::route_join_with_imports(&inv, &parsed, &res.edges);
 
     // Index-only run: the lookups need nothing past this point. The cache is
     // saved as loaded plus refreshed parses, so git, label and split entries

@@ -22,7 +22,7 @@
 
 use crate::parse::FileParse;
 use crate::types::{FileClass, Language};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 /// Bump when the stored shapes change. A mismatch ignores the store
@@ -46,7 +46,9 @@ use std::path::Path;
 /// v11: `Store` gains `configs` (mtime and size of manifests the index reads).
 /// A v10 store has no config stats, so freshness must say unknown rather than
 /// treat a changed tsconfig as fresh.
-pub const FORMAT: u32 = 11;
+/// v12: `FileParse` gains FastAPI/Flask router prefix/include evidence and
+/// `Store` gains `unreadable` file stats plus the fast `manifest.json` sidecar.
+pub const FORMAT: u32 = 12;
 
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StoredFile {
@@ -94,8 +96,36 @@ pub struct Store {
     pub files: HashMap<String, StoredFile>,
     #[serde(default)]
     pub configs: HashMap<String, ConfigStat>,
+    /// Source-extension files (<= MAX_SOURCE_BYTES) that could not be read as
+    /// UTF-8. Tracked so freshness does not permanently report them as stale.
+    #[serde(default)]
+    pub unreadable: HashMap<String, ConfigStat>,
     pub git: Option<StoredGit>,
     pub split_decision: Option<SplitDecision>,
+}
+
+/// Lightweight sidecar (`cache/manifest.json`) written beside `store.json` so
+/// freshness checks and zero-edge membership queries avoid deserializing the
+/// full AST cache on every lookup.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Manifest {
+    pub version: u32,
+    pub files: BTreeMap<String, ConfigStat>,
+    #[serde(default)]
+    pub configs: BTreeMap<String, ConfigStat>,
+    #[serde(default)]
+    pub analyzed: Vec<String>,
+}
+
+impl Manifest {
+    pub fn load(dir: &Path) -> Option<Manifest> {
+        let text = std::fs::read_to_string(dir.join("cache").join("manifest.json")).ok()?;
+        let manifest: Manifest = serde_json::from_str(&text).ok()?;
+        if manifest.version != FORMAT || manifest.files.is_empty() {
+            return None;
+        }
+        Some(manifest)
+    }
 }
 
 impl Store {
@@ -123,13 +153,50 @@ impl Store {
         }
     }
 
+    pub fn to_manifest(&self) -> Manifest {
+        let mut files: BTreeMap<String, ConfigStat> = self
+            .files
+            .iter()
+            .map(|(path, f)| {
+                (
+                    path.clone(),
+                    ConfigStat {
+                        mtime_ns: f.mtime_ns,
+                        size: f.size,
+                    },
+                )
+            })
+            .collect();
+        for (path, stat) in &self.unreadable {
+            files.entry(path.clone()).or_insert(*stat);
+        }
+        let configs: BTreeMap<String, ConfigStat> = self
+            .configs
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        let mut analyzed: Vec<String> = self
+            .files
+            .iter()
+            .filter(|(_, f)| f.class.is_analyzed())
+            .map(|(path, _)| path.clone())
+            .collect();
+        analyzed.sort();
+        Manifest {
+            version: self.version,
+            files,
+            configs,
+            analyzed,
+        }
+    }
+
     pub fn save(&self, dir: &Path) -> anyhow::Result<()> {
         let cache_dir = dir.join("cache");
         std::fs::create_dir_all(&cache_dir)?;
         let text = serde_json::to_string(self)?;
-        let tmp = cache_dir.join("store.json.tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, cache_dir.join("store.json"))?;
+        write_atomic(&cache_dir.join("store.json"), &text)?;
+        let manifest_text = serde_json::to_string(&self.to_manifest())?;
+        write_atomic(&cache_dir.join("manifest.json"), &manifest_text)?;
         // The cache must never be committed: it is machine-local derived
         // data. Created if absent, never clobbered if the user owns it.
         let ignore = dir.join(".gitignore");
@@ -138,6 +205,43 @@ impl Store {
         }
         Ok(())
     }
+}
+
+/// Write `text` to `path` via a unique sibling temp file and rename. Safe
+/// under concurrent writers and resilient to transient Windows sharing locks.
+pub fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    std::fs::write(&tmp, text).with_context(|| format!("cannot write {}", tmp.display()))?;
+
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 3 && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(last_err.expect("loop failed")).with_context(|| format!("cannot write {}", path.display()))
 }
 
 /// Hex SHA-256 of bytes. One hash function for file content and evidence

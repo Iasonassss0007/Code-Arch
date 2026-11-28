@@ -16,9 +16,10 @@
 
 use crate::{cache, freshness, inventory, query};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// Legacy protocol versions this server handshakes, oldest first.
 const SUPPORTED_VERSIONS: &[&str] = &[
@@ -35,6 +36,38 @@ const IMPORTERS_DESCRIPTION: &str = "Returns every file that imports a given fil
 const DEPS_DESCRIPTION: &str = "Returns every first-party file imported by a given file, from a static code graph. Use to inspect a file's direct dependencies without reading imports manually.";
 const ROUTE_CALLERS_DESCRIPTION: &str = "Returns frontend TypeScript/JavaScript files whose request URLs match a Python backend route (Django, Flask, or FastAPI), along with each caller's direct importers. Look up by backend `view` name or route `path`.";
 
+type FileSig = (u64, u64);
+
+struct CachedImports {
+    sig: FileSig,
+    manifest_sig: Option<FileSig>,
+    reverse: Rc<BTreeMap<String, Vec<String>>>,
+    forward: Rc<BTreeMap<String, Vec<String>>>,
+    analyzed: Rc<BTreeSet<String>>,
+}
+
+struct CachedRoutes {
+    sig: FileSig,
+    routes: Rc<BTreeMap<String, Vec<query::RouteEntry>>>,
+}
+
+#[derive(Default)]
+struct IndexCache {
+    imports: HashMap<PathBuf, CachedImports>,
+    routes: HashMap<PathBuf, CachedRoutes>,
+}
+
+fn file_sig(path: &Path) -> Option<FileSig> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos() as u64;
+    Some((mtime, meta.len()))
+}
+
 pub struct Server {
     /// Explicit repository root from `--repo` (or `Server::new`). When `None`,
     /// the server resolves the repo per call from `repo`, an absolute `path`,
@@ -48,6 +81,7 @@ pub struct Server {
     pub cache_base: Option<PathBuf>,
     pub refresh: bool,
     session_root: RefCell<Option<PathBuf>>,
+    cache: RefCell<IndexCache>,
 }
 
 impl Server {
@@ -58,6 +92,7 @@ impl Server {
             cache_base: None,
             refresh: false,
             session_root: RefCell::new(None),
+            cache: RefCell::new(IndexCache::default()),
         }
     }
 
@@ -68,6 +103,7 @@ impl Server {
             cache_base: None,
             refresh: true,
             session_root: RefCell::new(None),
+            cache: RefCell::new(IndexCache::default()),
         }
     }
 
@@ -264,6 +300,91 @@ impl Server {
         (repo, dir)
     }
 
+    #[allow(clippy::type_complexity)]
+    fn load_imports(
+        &self,
+        dir: &Path,
+        repo: &Path,
+    ) -> Result<
+        (
+            Rc<BTreeMap<String, Vec<String>>>,
+            Rc<BTreeMap<String, Vec<String>>>,
+            Rc<BTreeSet<String>>,
+        ),
+        String,
+    > {
+        let imports_path = dir.join("imports.md");
+        let sig = file_sig(&imports_path).ok_or_else(|| {
+            format!(
+                "no .codearch/imports.md under {}; run codearch {} first",
+                dir.display(),
+                repo.display()
+            )
+        })?;
+        let manifest_sig = file_sig(&dir.join("cache").join("manifest.json"));
+        {
+            let cache = self.cache.borrow();
+            if let Some(hit) = cache.imports.get(dir)
+                && hit.sig == sig
+                && hit.manifest_sig == manifest_sig
+            {
+                return Ok((
+                    Rc::clone(&hit.reverse),
+                    Rc::clone(&hit.forward),
+                    Rc::clone(&hit.analyzed),
+                ));
+            }
+        }
+        let text = query::index_text(dir, "imports.md", &repo.display().to_string())?;
+        let reverse = Rc::new(query::parse_imports(&text));
+        let forward = Rc::new(query::forward_index(&reverse));
+        let analyzed = Rc::new(query::analyzed_paths(dir));
+        self.cache.borrow_mut().imports.insert(
+            dir.to_path_buf(),
+            CachedImports {
+                sig,
+                manifest_sig,
+                reverse: Rc::clone(&reverse),
+                forward: Rc::clone(&forward),
+                analyzed: Rc::clone(&analyzed),
+            },
+        );
+        Ok((reverse, forward, analyzed))
+    }
+
+    fn load_routes(
+        &self,
+        dir: &Path,
+        repo: &Path,
+    ) -> Result<Rc<BTreeMap<String, Vec<query::RouteEntry>>>, String> {
+        let routes_path = dir.join("routes.md");
+        let sig = file_sig(&routes_path).ok_or_else(|| {
+            format!(
+                "no .codearch/routes.md under {}; run codearch {} first",
+                dir.display(),
+                repo.display()
+            )
+        })?;
+        {
+            let cache = self.cache.borrow();
+            if let Some(hit) = cache.routes.get(dir)
+                && hit.sig == sig
+            {
+                return Ok(Rc::clone(&hit.routes));
+            }
+        }
+        let text = query::index_text(dir, "routes.md", &repo.display().to_string())?;
+        let routes = Rc::new(query::parse_routes(&text));
+        self.cache.borrow_mut().routes.insert(
+            dir.to_path_buf(),
+            CachedRoutes {
+                sig,
+                routes: Rc::clone(&routes),
+            },
+        );
+        Ok(routes)
+    }
+
     fn call_importers(&self, id: &serde_json::Value, args: &serde_json::Value) -> serde_json::Value {
         let Some(path) = args.get("path").and_then(|p| p.as_str()) else {
             return tool_error(id, "importers needs a 'path' string argument");
@@ -287,14 +408,13 @@ impl Server {
             Err(e) => return tool_error(id, &e),
         };
         let fresh = freshness::resolve(&repo, &dir, self.refresh);
-        let text = match query::index_text(&dir, "imports.md", &repo.display().to_string()) {
-            Ok(t) => t,
+        let (index, _, analyzed) = match self.load_imports(&dir, &repo) {
+            Ok(loaded) => loaded,
             Err(e) => return tool_error(id, &missing_index_error(&e, &fresh)),
         };
-        let index = query::parse_imports(&text);
         let hits = query::importers(&index, &target, depth);
         if hits.is_empty() {
-            let reason = query::importers_miss(&index, &target, fresh.is_stale());
+            let reason = query::importers_miss_with(&index, &analyzed, &target, fresh.is_stale());
             return tool_text(id, &format!("{reason}\n{}", fresh.summary_line()), false);
         }
         tool_text(id, &query::importers_json_with(&target, &hits, &fresh.to_json()), false)
@@ -310,14 +430,13 @@ impl Server {
             Err(e) => return tool_error(id, &e),
         };
         let fresh = freshness::resolve(&repo, &dir, self.refresh);
-        let text = match query::index_text(&dir, "imports.md", &repo.display().to_string()) {
-            Ok(t) => t,
+        let (index, forward, analyzed) = match self.load_imports(&dir, &repo) {
+            Ok(loaded) => loaded,
             Err(e) => return tool_error(id, &missing_index_error(&e, &fresh)),
         };
-        let index = query::parse_imports(&text);
-        let hits = query::deps(&index, &target);
+        let hits = forward.get(&target).cloned().unwrap_or_default();
         if hits.is_empty() {
-            let reason = query::deps_miss(&index, &target);
+            let reason = query::deps_miss_with(&index, &analyzed, &target);
             return tool_text(id, &format!("{reason}\n{}", fresh.summary_line()), false);
         }
         tool_text(id, &query::deps_json_with(&target, &hits, &fresh.to_json()), false)
@@ -338,8 +457,8 @@ impl Server {
         }
         let (repo, dir) = self.resolve_context(args, None);
         let fresh = freshness::resolve(&repo, &dir, self.refresh);
-        let text = match query::index_text(&dir, "routes.md", &repo.display().to_string()) {
-            Ok(t) => t,
+        let index = match self.load_routes(&dir, &repo) {
+            Ok(r) => r,
             Err(e) => {
                 if dir.join("imports.md").exists() && !dir.join("routes.md").exists() {
                     return tool_error(
@@ -353,27 +472,23 @@ impl Server {
                 return tool_error(id, &missing_index_error(&e, &fresh));
             }
         };
-        let index: BTreeMap<String, Vec<query::RouteEntry>> = query::parse_routes(&text);
-        let imports = query::index_text(&dir, "imports.md", "")
-            .ok()
-            .map(|t| query::parse_imports(&t));
+        let imports = self.load_imports(&dir, &repo).ok().map(|(rev, _, _)| rev);
 
         if let Some(raw_path) = path {
             let normalized = query::normalize_route_path(raw_path);
             let matches = query::callers_for_path(&index, raw_path);
             if matches.is_empty() {
-                return tool_text(
-                    id,
-                    &format!(
-                        "no route in the index matches path '{normalized}'\n{}",
-                        fresh.summary_line()
-                    ),
-                    false,
-                );
+                let reason = query::callers_path_miss(&index, raw_path, fresh.is_stale());
+                return tool_text(id, &format!("{reason}\n{}", fresh.summary_line()), false);
             }
             return tool_text(
                 id,
-                &query::callers_path_json_with(&normalized, &matches, imports.as_ref(), &fresh.to_json()),
+                &query::callers_path_json_with(
+                    &normalized,
+                    &matches,
+                    imports.as_deref(),
+                    &fresh.to_json(),
+                ),
                 false,
             );
         }
@@ -386,7 +501,7 @@ impl Server {
         }
         tool_text(
             id,
-            &query::callers_json_with(view, &matches, imports.as_ref(), &fresh.to_json()),
+            &query::callers_json_with(view, &matches, imports.as_deref(), &fresh.to_json()),
             false,
         )
     }

@@ -99,6 +99,9 @@ pub struct FileParse {
     /// resolution by copying the target file's routes.
     #[serde(default)]
     pub includes: Vec<RouteInclude>,
+    /// Cross-file FastAPI `include_router` / Flask `register_blueprint` mounts.
+    #[serde(default)]
+    pub router_mounts: Vec<RouterMount>,
     /// The grammar reported at least one ERROR node.
     pub partial: bool,
 }
@@ -117,6 +120,16 @@ pub struct Route {
 pub struct RouteInclude {
     pub segments: Vec<String>,
     pub module: String,
+}
+
+/// A FastAPI `include_router(target, prefix=...)` or Flask
+/// `register_blueprint(target, url_prefix=...)` mount.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RouterMount {
+    pub segments: Vec<String>,
+    /// Leading identifier of the mounted router/blueprint expression
+    /// (e.g. `users` for `users.router`, or `users_router` for `users_router`).
+    pub target: String,
 }
 
 pub struct Parsers {
@@ -343,7 +356,13 @@ pub fn parse_one(parsers: &mut Parsers, id: FileId, lang: Language, src: &str) -
     };
     let root = tree.root_node();
     out.partial = root.has_error();
-    visit(root, src, false, lang.is_python(), &mut out, 0, false);    out.urls.sort();
+    let py_router_prefixes = if lang.is_python() {
+        python_router_prefixes(root, src)
+    } else {
+        std::collections::HashMap::new()
+    };
+    visit(root, src, false, lang.is_python(), &py_router_prefixes, &mut out, 0, false);
+    out.urls.sort();
     out.urls.dedup();
     if lang.is_python() {
         python_routes(root, src, &[], &mut out.routes, &mut out.includes, 0);
@@ -360,7 +379,20 @@ pub fn parse_one(parsers: &mut Parsers, id: FileId, lang: Language, src: &str) -
 /// Text evidence that a TS file sends HTTP requests itself.
 /// Client names only: a project's own config field (e.g. a base-URL setting)
 /// would make the rule agree with one codebase's conventions.
-const HTTP_MARKERS: &[&str] = &["HttpClient", "this.http.", "fetch(", "axios"];
+const HTTP_MARKERS: &[&str] = &[
+    "HttpClient",
+    "this.http.",
+    "fetch(",
+    "$fetch(",
+    "ofetch",
+    "axios",
+    "ky.",
+    "useFetch(",
+];
+
+/// Receiver substrings (case-insensitive) where `.get(...)` is an HTTP request
+/// rather than a map/form/DOM lookup like `form.get('name')`.
+const HTTP_GET_RECEIVERS: &[&str] = &["http", "axios", "api", "client", "fetch", "ky", "request"];
 
 /// Object keys whose values are client-side route paths (Angular and React
 /// router config), never request URLs.
@@ -519,6 +551,7 @@ fn visit(
     src: &str,
     in_export: bool,
     py: bool,
+    py_router_prefixes: &std::collections::HashMap<String, Vec<String>>,
     out: &mut FileParse,
     depth: usize,
     in_specifier: bool,
@@ -561,7 +594,7 @@ fn visit(
         .filter(|n| n.kind() == "string");
 
     if py {
-        visit_python(node, src, line, out);
+        visit_python(node, src, line, py_router_prefixes, out);
     } else {
         let exported = in_export || kind == EXPORT_NODE;
 
@@ -685,6 +718,7 @@ fn visit(
             src,
             in_export || kind == EXPORT_NODE,
             py,
+            py_router_prefixes,
             out,
             depth + 1,
             child_spec,
@@ -716,7 +750,11 @@ fn call_args_are_non_request(node: Node, src: &str) -> bool {
     if NON_REQUEST_METHODS.contains(&method.as_str()) {
         return true;
     }
-    method == "get" && !object.contains("http")
+    if method == "get" {
+        let lower = object.to_ascii_lowercase();
+        return !HTTP_GET_RECEIVERS.iter().any(|r| lower.contains(r));
+    }
+    false
 }
 
 /// The `value` child of a `{ path: ... }`-shaped pair whose key names a
@@ -737,7 +775,13 @@ fn router_path_value<'a>(node: Node<'a>, src: &str) -> Option<Node<'a>> {
 /// Python half of `visit`. Import extraction reads node text rather than
 /// grammar fields: field names drift between grammar versions, while the
 /// surface syntax (`import a.b`, `from .x import y`) does not.
-fn visit_python(node: Node, src: &str, line: usize, out: &mut FileParse) {
+fn visit_python(
+    node: Node,
+    src: &str,
+    line: usize,
+    router_prefixes: &std::collections::HashMap<String, Vec<String>>,
+    out: &mut FileParse,
+) {
     match node.kind() {
         "import_statement" => {
             for spec in python_import_names(node, src) {
@@ -765,6 +809,9 @@ fn visit_python(node: Node, src: &str, line: usize, out: &mut FileParse) {
             if let Some(spec) = django_include_specifier(node, src) {
                 out.refs.push(RawRef { specifier: spec, line });
             }
+            if let Some(mount) = python_router_mount(node, src) {
+                out.router_mounts.push(mount);
+            }
             // Django `path('api/x/', …)`: same first-string convention as
             // decorators, gated on the callee name.
             if let Some(raw) = path_call_string(node, src) {
@@ -785,7 +832,7 @@ fn visit_python(node: Node, src: &str, line: usize, out: &mut FileParse) {
         }
         "function_definition" | "class_definition" => {
             if node.kind() == "function_definition" {
-                push_decorator_routes(node, src, out);
+                push_decorator_routes(node, src, router_prefixes, out);
             }
             if let Some(name_node) = node.child_by_field_name("name") {
                 if let Ok(name) = name_node.utf8_text(src.as_bytes()) {
@@ -1059,7 +1106,98 @@ fn route_decorator_name(name: &str) -> bool {
     )
 }
 
-fn decorator_route_pattern(decorator: Node, src: &str) -> Option<String> {
+fn python_kwarg_string(args: Node, src: &str, keys: &[&str]) -> Option<String> {
+    let mut cursor = args.walk();
+    for child in args.named_children(&mut cursor) {
+        if child.kind() != "keyword_argument" {
+            continue;
+        }
+        let name = child
+            .child_by_field_name("name")
+            .and_then(|n| n.utf8_text(src.as_bytes()).ok())?;
+        if keys.contains(&name) {
+            let val = child.child_by_field_name("value")?;
+            return string_value(val, src);
+        }
+    }
+    None
+}
+
+/// Collect same-file FastAPI `router = APIRouter(prefix="/api/users")` and
+/// Flask `bp = Blueprint("users", __name__, url_prefix="/api/users")` bindings.
+fn python_router_prefixes(root: Node, src: &str) -> std::collections::HashMap<String, Vec<String>> {
+    let mut map = std::collections::HashMap::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "assignment" {
+            if let (Some(left), Some(right)) = (
+                node.child_by_field_name("left"),
+                node.child_by_field_name("right"),
+            ) && left.kind() == "identifier"
+                && right.kind() == "call"
+                && let Ok(var) = left.utf8_text(src.as_bytes())
+                && let Some(callee) = right.child_by_field_name("function")
+                && let Ok(callee_text) = callee.utf8_text(src.as_bytes())
+                && matches!(
+                    callee_text.rsplit('.').next(),
+                    Some("APIRouter" | "Blueprint")
+                )
+                && let Some(args) = right.child_by_field_name("arguments")
+                && let Some(prefix) = python_kwarg_string(args, src, &["prefix", "url_prefix"])
+            {
+                let segs = route_segments(&prefix);
+                if !segs.is_empty() {
+                    map.insert(var.to_string(), segs);
+                }
+            }
+            continue;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if child.is_named() {
+                stack.push(child);
+            }
+        }
+    }
+    map
+}
+
+/// FastAPI `app.include_router(users.router, prefix="/api")` or Flask
+/// `app.register_blueprint(users_bp, url_prefix="/api")`.
+fn python_router_mount(node: Node, src: &str) -> Option<RouterMount> {
+    let callee = node.child_by_field_name("function")?;
+    if callee.kind() != "attribute" {
+        return None;
+    }
+    let method = callee
+        .child_by_field_name("attribute")?
+        .utf8_text(src.as_bytes())
+        .ok()?;
+    if !matches!(method, "include_router" | "register_blueprint") {
+        return None;
+    }
+    let args = node.child_by_field_name("arguments")?;
+    let prefix = python_kwarg_string(args, src, &["prefix", "url_prefix"])?;
+    let segments = route_segments(&prefix);
+    if segments.is_empty() {
+        return None;
+    }
+    let mut cursor = args.walk();
+    let first = args
+        .named_children(&mut cursor)
+        .find(|c| c.kind() != "keyword_argument" && c.kind() != "comment")?;
+    let raw_target = first.utf8_text(src.as_bytes()).ok()?;
+    let target = raw_target.split('.').next()?.trim();
+    if !is_identifier(target) {
+        return None;
+    }
+    Some(RouterMount {
+        segments,
+        target: target.to_string(),
+    })
+}
+
+fn decorator_route_info(decorator: Node, src: &str) -> Option<(Option<String>, String)> {
     let mut cursor = decorator.walk();
     let call = decorator.children(&mut cursor).find(|c| c.kind() == "call")?;
     let callee = call.child_by_field_name("function")?;
@@ -1073,16 +1211,25 @@ fn decorator_route_pattern(decorator: Node, src: &str) -> Option<String> {
     if !route_decorator_name(name) {
         return None;
     }
+    let receiver = callee
+        .child_by_field_name("object")
+        .and_then(|o| o.utf8_text(src.as_bytes()).ok())
+        .map(str::to_string);
     let args = call.child_by_field_name("arguments")?;
     let mut cursor = args.walk();
     let mut positional = args
         .named_children(&mut cursor)
         .filter(|c| c.kind() != "keyword_argument" && c.kind() != "comment");
     let pattern = string_value(positional.next()?, src)?;
-    pattern.contains('/').then_some(pattern)
+    Some((receiver, pattern))
 }
 
-fn push_decorator_routes(func: Node, src: &str, out: &mut FileParse) {
+fn push_decorator_routes(
+    func: Node,
+    src: &str,
+    router_prefixes: &std::collections::HashMap<String, Vec<String>>,
+    out: &mut FileParse,
+) {
     let Some(parent) = func.parent() else {
         return;
     };
@@ -1101,12 +1248,27 @@ fn push_decorator_routes(func: Node, src: &str, out: &mut FileParse) {
         if child.kind() != "decorator" {
             continue;
         }
-        let Some(pattern) = decorator_route_pattern(child, src) else {
+        let Some((receiver, pattern)) = decorator_route_info(child, src) else {
             continue;
         };
-        let segments = route_segments(&pattern);
+        let prefix = receiver
+            .as_deref()
+            .and_then(|r| router_prefixes.get(r))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if prefix.is_empty() && !pattern.contains('/') {
+            continue;
+        }
+        let mut segments = prefix.to_vec();
+        segments.extend(route_segments(&pattern));
         if segments.is_empty() {
             continue;
+        }
+        if !prefix.is_empty() {
+            let full = format!("{}/{}", prefix.join("/"), pattern.trim_start_matches('/'));
+            if let Some(u) = normalize_url(&full) {
+                out.urls.push(u);
+            }
         }
         out.routes.push(Route {
             segments,

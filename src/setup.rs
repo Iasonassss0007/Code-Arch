@@ -245,13 +245,7 @@ fn read_optional(path: &Path) -> Result<Option<String>, String> {
 }
 
 fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, content).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    crate::cache::write_atomic(path, content).map_err(|e| format!("{e:#}"))
 }
 
 pub fn merge_server(existing: Option<&str>, entry: &Value) -> Result<(String, bool), String> {

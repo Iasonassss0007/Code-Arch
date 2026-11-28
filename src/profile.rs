@@ -57,6 +57,7 @@ const FRAMEWORKS: &[(&str, &str)] = &[
     // Python (M4). Matched against normalized dependency names from
     // pyproject.toml and requirements files, not against imports.
     ("django", "Django"),
+    ("fastapi", "FastAPI"),
     ("flask", "Flask"),
     ("sqlalchemy", "SQLAlchemy"),
     ("djangorestframework", "DRF"),
@@ -198,7 +199,7 @@ pub fn detect(inv: &Inventory) -> Profile {
     // resolve: paperless-ngx's `'src/app/services/...'` specifiers were all
     // unresolved without it. Only the tsconfig is read; the directory does
     // not become a package, so package scoping is unchanged.
-    for app in nested_ts_apps(&inv.root, &p.package_dirs) {
+    for app in nested_ts_apps(&inv.root, &inv.manifests, &p.package_dirs) {
         read_tsconfig(&inv.root, &app, &local_dirs, &mut p);
     }
 
@@ -263,12 +264,32 @@ fn read_package_json(raw: &serde_json::Value, prefix: &str, p: &mut Profile) {
 
 const EXPORT_CONDITIONS: &[&str] = &["source", "import", "module", "default", "require", "node"];
 
-fn manifest_target(value: &serde_json::Value) -> Option<String> {
+fn manifest_target_shallow(value: &serde_json::Value) -> Option<String> {
     match value {
         serde_json::Value::String(s) => Some(s.clone()),
         serde_json::Value::Object(o) => EXPORT_CONDITIONS
             .iter()
             .find_map(|k| o.get(*k).and_then(|v| v.as_str()).map(str::to_string)),
+        _ => None,
+    }
+}
+
+fn manifest_target(value: &serde_json::Value) -> Option<String> {
+    manifest_target_depth(value, 0)
+}
+
+fn manifest_target_depth(value: &serde_json::Value, depth: usize) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    match value {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .find_map(|v| manifest_target_depth(v, depth + 1)),
+        serde_json::Value::Object(o) => EXPORT_CONDITIONS
+            .iter()
+            .find_map(|k| o.get(*k).and_then(|v| manifest_target_depth(v, depth + 1))),
         _ => None,
     }
 }
@@ -281,7 +302,12 @@ fn manifest_map(raw: &serde_json::Value, field: &str, dir: &str) -> Vec<(String,
         .filter(|(key, _)| field != "exports" || *key != ".")
         .filter(|(key, _)| field != "imports" || key.starts_with('#'))
         .map(|(key, value)| {
-            let targets = manifest_target(value).map(|t| vec![rebase(dir, &t)]).unwrap_or_default();
+            let resolved = if field == "exports" {
+                manifest_target(value)
+            } else {
+                manifest_target_shallow(value)
+            };
+            let targets = resolved.map(|t| vec![rebase(dir, &t)]).unwrap_or_default();
             (key.clone(), targets)
         })
         .collect()
@@ -416,7 +442,41 @@ fn load_tsconfig(root: &Path, file: &Path, local: &HashMap<String, String>, dept
         out.base_url = Some((b.to_string(), rel_dir.clone()));
     }
     if let Some(paths) = co.and_then(|c| c.get("paths")).and_then(|x| x.as_object()) {
-        out.paths = Some((paths.clone(), rel_dir));
+        out.paths = Some((paths.clone(), rel_dir.clone()));
+    }
+    // TypeScript project references (e.g. Vite's root `tsconfig.json` pointing
+    // to `./tsconfig.app.json` and `./tsconfig.node.json`): merge any sibling
+    // reference's baseUrl/paths when not already set on this config.
+    if let Some(refs) = v.get("references").and_then(|r| r.as_array()) {
+        for r in refs {
+            let Some(ref_spec) = r.get("path").and_then(|p| p.as_str()) else {
+                continue;
+            };
+            let Some(target) = extends_target(root, dir, ref_spec, local) else {
+                continue;
+            };
+            if target.parent() != Some(dir) || target == file {
+                continue;
+            }
+            let Some(child) = load_tsconfig(root, &target, local, depth + 1) else {
+                continue;
+            };
+            if out.base_url.is_none() {
+                out.base_url = child.base_url;
+            }
+            if let Some((child_paths, child_decl)) = child.paths {
+                match &mut out.paths {
+                    Some((existing, _)) => {
+                        for (k, val) in child_paths {
+                            existing.entry(k).or_insert(val);
+                        }
+                    }
+                    None => {
+                        out.paths = Some((child_paths, child_decl));
+                    }
+                }
+            }
+        }
     }
     Some(out)
 }
@@ -446,11 +506,23 @@ fn collect_extends(
         return;
     };
     let dir = file.parent().unwrap_or(root);
-    let parents: Vec<String> = match v.get("extends") {
+    let mut parents: Vec<String> = match v.get("extends") {
         Some(serde_json::Value::String(s)) => vec![s.clone()],
-        Some(serde_json::Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
-        _ => return,
+        Some(serde_json::Value::Array(a)) => {
+            a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()
+        }
+        _ => Vec::new(),
     };
+    if let Some(refs) = v.get("references").and_then(|r| r.as_array()) {
+        for r in refs {
+            if let Some(p) = r.get("path").and_then(|x| x.as_str()) {
+                parents.push(p.to_string());
+            }
+        }
+    }
+    if parents.is_empty() {
+        return;
+    }
     for spec in parents {
         let Some(target) = extends_target(root, dir, &spec, local) else {
             continue;
@@ -627,25 +699,40 @@ fn join_rel(dir: &str, name: &str) -> String {
     }
 }
 
-/// Top-level directories with their own tsconfig/jsconfig that no workspace
-/// declares, sorted. Hidden and dependency directories are skipped.
-fn nested_ts_apps(root: &Path, packages: &[String]) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return Vec::new();
+/// Directories with their own tsconfig/jsconfig that no workspace declares,
+/// sorted. Checks top-level dirs plus any nested `package.json` directory
+/// already found during the inventory walk (zero extra directory scans).
+fn nested_ts_apps(root: &Path, manifests: &[String], packages: &[String]) -> Vec<String> {
+    let has_ts_cfg = |rel: &str| {
+        ["tsconfig.json", "jsconfig.json"]
+            .iter()
+            .any(|f| root.join(rel).join(f).is_file())
     };
-    let mut out: Vec<String> = entries
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| e.file_name().to_str().map(str::to_string))
-        .filter(|name| !name.starts_with('.') && name != "node_modules")
-        .filter(|name| !packages.contains(name))
-        .filter(|name| {
-            ["tsconfig.json", "jsconfig.json"]
-                .iter()
-                .any(|f| root.join(name).join(f).is_file())
-        })
-        .collect();
+    let mut out: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(root) {
+        out.extend(
+            entries
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                .filter(|name| !name.starts_with('.') && name != "node_modules")
+                .filter(|name| !packages.contains(name))
+                .filter(|name| has_ts_cfg(name)),
+        );
+    }
+    for m in manifests {
+        let Some((dir, _)) = m.rsplit_once('/') else {
+            continue;
+        };
+        if dir.is_empty() || packages.iter().any(|p| p == dir) {
+            continue;
+        }
+        if has_ts_cfg(dir) {
+            out.push(dir.to_string());
+        }
+    }
     out.sort();
+    out.dedup();
     out
 }
 
