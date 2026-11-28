@@ -36,6 +36,7 @@ pub mod query;
 pub mod rank;
 pub mod render;
 pub mod resolve;
+pub mod setup;
 pub mod split;
 pub mod types;
 
@@ -862,7 +863,7 @@ mod tests {
 
     #[test]
     fn index_only_run_writes_the_same_index_and_keeps_the_map_cache() {
-        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("eval/fixtures/tier1");
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tier1");
         let tmp = std::env::temp_dir().join(format!("codearch-index-only-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
@@ -928,7 +929,7 @@ mod tests {
 
     #[test]
     fn run_writes_the_import_index_and_links_it_from_the_map() {
-        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("eval/fixtures/tier1");
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tier1");
         let tmp = std::env::temp_dir().join(format!("codearch-imports-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();

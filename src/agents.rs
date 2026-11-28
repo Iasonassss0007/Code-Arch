@@ -26,16 +26,17 @@ pub fn block(has_routes: bool) -> String {
         "",
         "- `codearch importers <file> [--depth N] [--json]`: every file that imports `<file>`, directly (depth 1) or \
 transitively, from a static import index. Run it before changing a file to see what else is affected.",
-        "- `codearch mcp` serves the same lookups over stdio. `--refresh` rebuilds a stale or unknown index first.",
+        "- `codearch deps <file> [--json]`: every first-party file imported by `<file>`.",
+        "- `codearch mcp` serves these lookups over stdio and refreshes automatically.",
     ];
     if has_routes {
         lines.push(
-            "- `codearch callers <View>`: frontend files requesting that backend view's routes, each with its direct importers.",
+            "- `codearch callers <View>` or `codearch callers --path <route>`: frontend files requesting that backend route, each with its direct importers.",
         );
     }
     lines.extend([
         "",
-        "Each answer reports whether the index is fresh. If it says stale or unknown, run `codearch` and ask again.",
+        "Each answer reports whether the index is fresh. If it says stale or unknown, pass `--refresh` or run `codearch` and ask again.",
         END,
     ]);
     lines.join("\n")
@@ -96,10 +97,10 @@ mod tests {
     #[test]
     fn block_stays_short() {
         let words = block(true).split_whitespace().count();
-        assert_eq!(words, 110, "{words} words");
-        assert!(words < 120, "{words} words");
+        assert!(words < 140, "{words} words");
         let text = block(false);
         assert!(text.contains("[--depth N] [--json]"));
+        assert!(text.contains("`codearch deps <file>"));
         assert!(text.contains("`--refresh`"));
         assert!(text.contains("`codearch mcp`"));
         assert!(!text.contains("codearch callers"));

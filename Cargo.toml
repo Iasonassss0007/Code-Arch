@@ -5,7 +5,6 @@ edition = "2024"
 license = "MIT"
 description = "Local code-graph lookups for coding agents: importers and cross-language route callers"
 repository = "https://github.com/Iasonassss0007/Code-Arch"
-default-run = "codearch"
 
 [dependencies]
 anyhow = "1.0.104"

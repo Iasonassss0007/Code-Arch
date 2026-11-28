@@ -130,16 +130,35 @@ enum Commands {
         #[arg(long)]
         codearch_dir: Option<PathBuf>,
     },
-    /// Serve the two lookups as MCP tools over stdio.
+    /// Serve code-graph lookups as MCP tools over stdio (auto-refreshes by default).
     Mcp {
-        #[arg(long, help = REFRESH_HELP)]
+        /// Rebuild a stale or missing index automatically before answering (now the default).
+        #[arg(long, conflicts_with = "no_refresh")]
         refresh: bool,
-        /// Repository root (default: `.`).
+        /// Do not auto-build or rebuild indexes; read existing index files only.
+        #[arg(long, conflicts_with = "refresh")]
+        no_refresh: bool,
+        /// Pin a single repository root instead of resolving per call.
         #[arg(long)]
         repo: Option<PathBuf>,
-        /// Where the index files are read from (default: <repo>/.codearch).
+        /// Where the index files are read/written (default: <repo>/.codearch if present, else user cache dir).
         #[arg(long)]
         codearch_dir: Option<PathBuf>,
+    },
+    /// Configure installed coding agents (Claude Code, Cursor, Windsurf, Claude Desktop, Antigravity) to use codearch over MCP.
+    Setup {
+        /// Target specific client(s) instead of auto-detecting (claude-code, cursor, windsurf, claude-desktop, antigravity).
+        #[arg(long = "client")]
+        clients: Vec<String>,
+        /// Register `npx -y @iasonas/codearch mcp` instead of `codearch mcp`.
+        #[arg(long)]
+        npx: bool,
+        /// Remove codearch from agent MCP configs instead of adding it.
+        #[arg(long)]
+        remove: bool,
+        /// Show which config files would change without writing them.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Print the block that tells agents these lookups exist, or merge it
     /// into a file they read (e.g. AGENTS.md) with --write.
@@ -455,7 +474,7 @@ fn run_query(command: &Commands) -> i32 {
                 Err(e) => {
                     if dir.join("imports.md").exists() && !dir.join("routes.md").exists() {
                         eprintln!(
-                            "the index under {} has no Django route declarations; codearch callers needs path(), re_path(), url(), or register() in Python",
+                            "the index under {} has no Python route declarations with frontend callers (Django, Flask, or FastAPI)",
                             dir.display()
                         );
                     } else {
@@ -530,18 +549,105 @@ fn run_query(command: &Commands) -> i32 {
             0
         }
         Commands::Mcp {
-            refresh,
+            refresh: _,
+            no_refresh,
             repo,
             codearch_dir,
         } => {
-            let repo = repo.clone().unwrap_or_else(|| PathBuf::from("."));
-            let server = codearch::mcp::Server::new(repo, codearch_dir.clone()).with_refresh(*refresh);
+            let server = codearch::mcp::Server::auto(repo.clone(), codearch_dir.clone())
+                .with_refresh(!*no_refresh);
             let stdin = std::io::stdin();
             server.serve(
                 std::io::BufReader::new(stdin.lock()),
                 std::io::stdout(),
             );
             0
+        }
+        Commands::Setup {
+            clients,
+            npx,
+            remove,
+            dry_run,
+        } => {
+            let mut parsed_clients = Vec::with_capacity(clients.len());
+            for name in clients {
+                match codearch::setup::Client::parse(name) {
+                    Some(c) => parsed_clients.push(c),
+                    None => {
+                        eprintln!(
+                            "unknown client '{name}'; expected one of: claude-code, cursor, windsurf, claude-desktop, antigravity"
+                        );
+                        return 2;
+                    }
+                }
+            }
+            let dirs = match codearch::setup::HostDirs::current() {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            };
+            let command = if *npx {
+                codearch::setup::ServerCommand::Npx
+            } else {
+                codearch::setup::ServerCommand::detect()
+            };
+            let results = codearch::setup::run(
+                &dirs,
+                &codearch::setup::SetupOptions {
+                    clients: parsed_clients,
+                    command,
+                    remove: *remove,
+                    dry_run: *dry_run,
+                },
+            );
+            if results.is_empty() {
+                println!(
+                    "No supported agent configs detected. Pass --client <name> (claude-code, cursor, windsurf, claude-desktop, antigravity) or add this MCP server manually:"
+                );
+                println!();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "mcpServers": {
+                            codearch::setup::SERVER_KEY: command.entry()
+                        }
+                    }))
+                    .unwrap_or_default()
+                );
+                return 0;
+            }
+            let mut had_error = false;
+            for r in results {
+                let name = r.client.display_name();
+                let path = r.path.display();
+                match r.outcome {
+                    Ok(codearch::setup::Outcome::Configured) => {
+                        println!("Configured {name} ({path})");
+                    }
+                    Ok(codearch::setup::Outcome::AlreadyConfigured) => {
+                        println!("{name} already configured ({path})");
+                    }
+                    Ok(codearch::setup::Outcome::Removed) => {
+                        println!("Removed codearch from {name} ({path})");
+                    }
+                    Ok(codearch::setup::Outcome::NotConfigured) => {
+                        println!("{name} was not configured ({path})");
+                    }
+                    Ok(codearch::setup::Outcome::WouldConfigure) => {
+                        println!("Would configure {name} ({path})");
+                    }
+                    Ok(codearch::setup::Outcome::WouldRemove) => {
+                        println!("Would remove codearch from {name} ({path})");
+                    }
+                    Err(e) => {
+                        had_error = true;
+                        eprintln!("Failed to update {name} ({path}): {e}");
+                    }
+                }
+            }
+            if had_error { 2 } else { 0 }
         }
         Commands::Agents {
             write,
@@ -615,7 +721,7 @@ mod tests {
         assert!(cli(&["."]).command.is_none());
         assert!(!cli(&["."]).map, "indexes only by default");
         assert_eq!(cli(&["src"]).path, PathBuf::from("src"));
-        assert!(cli(&["--map", "--no-git", "eval/fixtures/xlang"]).command.is_none());
+        assert!(cli(&["--map", "--no-git", "tests/fixtures/xlang"]).command.is_none());
         assert!(cli(&["--map", "--budget", "100", "."]).map);
         assert!(cli(&["--codearch-dir", "state", "."]).command.is_none());
     }
@@ -648,11 +754,19 @@ mod tests {
         ));
         assert!(matches!(
             cli(&["mcp", "--refresh"]).command,
-            Some(Commands::Mcp { refresh: true, .. })
+            Some(Commands::Mcp { refresh: true, no_refresh: false, .. })
         ));
         assert!(matches!(
             cli(&["mcp"]).command,
-            Some(Commands::Mcp { refresh: false, .. })
+            Some(Commands::Mcp { refresh: false, no_refresh: false, .. })
+        ));
+        assert!(matches!(
+            cli(&["mcp", "--no-refresh"]).command,
+            Some(Commands::Mcp { refresh: false, no_refresh: true, .. })
+        ));
+        assert!(matches!(
+            cli(&["setup", "--client", "cursor", "--npx", "--dry-run"]).command,
+            Some(Commands::Setup { npx: true, dry_run: true, remove: false, .. })
         ));
     }
 

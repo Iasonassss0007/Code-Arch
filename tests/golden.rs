@@ -47,7 +47,7 @@ impl Drop for Scratch {
 
 fn fixture_src(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("eval/fixtures")
+        .join("tests/fixtures")
         .join(name)
 }
 
@@ -273,7 +273,7 @@ fn mono_callers_without_routes_exits_2() {
     assert_eq!(out.status.code(), Some(2), "mono callers exit");
     let stderr = stderr_text(&out);
     let expected = format!(
-        "the index under {} has no Django route declarations; codearch callers needs path(), re_path(), url(), or register() in Python",
+        "the index under {} has no Python route declarations with frontend callers (Django, Flask, or FastAPI)",
         scratch.path.join(".codearch").display()
     );
     assert!(
@@ -448,4 +448,149 @@ fn unresolved_flag_lists_the_broken_import() {
     assert_eq!(without.status.code(), Some(0), "plain index exit");
     let plain = String::from_utf8(without.stdout).expect("plain stdout utf-8");
     assert!(!plain.contains("Unresolved:"), "plain index printed unresolved: {plain}");
+}
+
+#[test]
+fn mcp_binary_zero_config_auto_indexes_and_serves_all_tools_without_dirtying_repo() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let scratch = copy_fixture("xlang");
+    let cache_dir = Scratch::new("mcp-cache");
+    let repo_uri = format!(
+        "file:///{}",
+        scratch
+            .path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_codearch"))
+        .arg("mcp")
+        .env("CODEARCH_CACHE_DIR", &cache_dir.path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn codearch mcp");
+
+    let requests = [
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "rootUri": repo_uri,
+                "capabilities": {},
+                "clientInfo": {"name": "golden-test", "version": "0"}
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "importers",
+                "arguments": {"path": "frontend/api.ts"}
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "deps",
+                "arguments": {"path": "frontend/list.ts"}
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "route_callers",
+                "arguments": {"path": "/api/users"}
+            }
+        }),
+    ];
+
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        for req in &requests {
+            writeln!(stdin, "{req}").expect("write request");
+        }
+    }
+
+    let out = child.wait_with_output().expect("wait codearch mcp");
+    assert_eq!(out.status.code(), Some(0), "mcp exit: {}", stderr_text(&out));
+    let replies: Vec<serde_json::Value> = String::from_utf8(out.stdout)
+        .expect("mcp stdout utf-8")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("json-rpc line"))
+        .collect();
+    assert_eq!(replies.len(), 4, "{replies:?}");
+
+    let importers: serde_json::Value =
+        serde_json::from_str(replies[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        importers["importers"],
+        serde_json::json!([{"path": "frontend/list.ts", "depth": 1}])
+    );
+    assert_eq!(importers["freshness"]["state"], "fresh");
+    assert_eq!(importers["freshness"]["refreshed"], true);
+
+    let deps: serde_json::Value =
+        serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(deps["deps"], serde_json::json!(["frontend/api.ts"]));
+
+    let callers: serde_json::Value =
+        serde_json::from_str(replies[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(
+        json_callers(&callers).iter().any(|c| c == "frontend/api.ts"),
+        "mcp route_callers by path: {callers}"
+    );
+    assert!(
+        !scratch.path.join(".codearch").exists(),
+        "zero-config mcp must not create .codearch inside the target repo"
+    );
+}
+
+#[test]
+fn setup_subcommand_writes_and_removes_mcp_config() {
+    let home = Scratch::new("setup-home");
+    let cursor_dir = home.path.join(".cursor");
+    std::fs::create_dir_all(&cursor_dir).expect("create .cursor");
+
+    let run_setup = |extra: &[&str]| -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_codearch"));
+        cmd.arg("setup")
+            .args(extra)
+            .env("HOME", &home.path)
+            .env("USERPROFILE", &home.path)
+            .env("APPDATA", home.path.join("appdata"));
+        cmd.output().expect("spawn codearch setup")
+    };
+
+    let dry = run_setup(&["--client", "cursor", "--npx", "--dry-run"]);
+    assert_eq!(dry.status.code(), Some(0), "setup dry-run: {}", stderr_text(&dry));
+    assert!(!cursor_dir.join("mcp.json").exists(), "dry-run must not write");
+
+    let install = run_setup(&["--client", "cursor", "--npx"]);
+    assert_eq!(install.status.code(), Some(0), "setup install: {}", stderr_text(&install));
+    let cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(cursor_dir.join("mcp.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        cfg["mcpServers"]["codearch"],
+        serde_json::json!({"command": "npx", "args": ["-y", "@iasonas/codearch", "mcp"]})
+    );
+
+    let remove = run_setup(&["--client", "cursor", "--remove"]);
+    assert_eq!(remove.status.code(), Some(0), "setup remove: {}", stderr_text(&remove));
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(cursor_dir.join("mcp.json")).unwrap())
+            .unwrap();
+    assert!(after["mcpServers"].get("codearch").is_none());
 }
