@@ -1,61 +1,191 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="378" viewBox="0 0 760 378" role="img" aria-label="Answer quality (F1, higher is better)">
-<title>Answer quality (F1, higher is better)</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="362" viewBox="0 0 880 362" role="img" aria-label="Agent benchmark: codearch vs grep across accuracy, context read, and billed tokens">
+<title>Agent benchmark: codearch vs grep</title>
 <style>
-  svg { --surface:#fcfcfb; --text-1:#0b0b0b; --text-2:#52514e; --grid:#e4e3df;
-         --lookup:#2a78d6; --map:#eb6834; --none:#1baf7a; }
+  svg {
+    --bg: #ffffff;
+    --border: #e5e7eb;
+    --grid: #ebedf0;
+    --axis: #9ca3af;
+    --text-1: #111827;
+    --text-2: #57606a;
+    --text-3: #6e7781;
+    --accent: #2563eb;
+    --accent-text: #ffffff;
+    --baseline: #cfd6df;
+  }
   @media (prefers-color-scheme: dark) {
-    svg { --surface:#1a1a19; --text-1:#ffffff; --text-2:#c3c2b7; --grid:#383835;
-           --lookup:#3987e5; --map:#d95926; --none:#199e70; }
+    svg {
+      --bg: #0d1117;
+      --border: #262c36;
+      --grid: #1f242c;
+      --axis: #484f58;
+      --text-1: #f0f6fc;
+      --text-2: #8b949e;
+      --text-3: #7d8590;
+      --accent: #3b82f6;
+      --accent-text: #ffffff;
+      --baseline: #3b434d;
+    }
   }
   text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
-  .title { font-size:17px; font-weight:600; fill:var(--text-1); }
-  .group { font-size:14px; font-weight:600; fill:var(--text-1); }
-  .note { font-size:12px; fill:var(--text-2); }
-  .label { font-size:13px; fill:var(--text-1); }
-  .value { font-size:13px; font-weight:600; fill:var(--text-1); }
-  .tick { font-size:11px; fill:var(--text-2); }
+  .title { font-size: 15.5px; font-weight: 600; fill: var(--text-1); }
+  .sub { font-size: 12px; fill: var(--text-2); }
+  .panel { font-size: 13px; font-weight: 600; fill: var(--text-1); }
+  .panel-sub { font-size: 11px; fill: var(--text-2); }
+  .cat { font-size: 11.5px; font-weight: 500; fill: var(--text-1); }
+  .cat-sub { font-size: 10.5px; fill: var(--text-2); }
+  .tick { font-size: 10.5px; fill: var(--text-3); }
+  .val-hi {
+    font-size: 12px; font-weight: 600; fill: var(--text-1);
+    paint-order: stroke; stroke: var(--bg); stroke-width: 5px; stroke-linejoin: round;
+  }
+  .val-lo {
+    font-size: 11.5px; font-weight: 500; fill: var(--text-2);
+    paint-order: stroke; stroke: var(--bg); stroke-width: 5px; stroke-linejoin: round;
+  }
+  .in-bar { font-size: 10.5px; font-weight: 600; fill: var(--accent-text); }
+  .legend { font-size: 12px; fill: var(--text-2); }
+  .legend-hi { font-size: 12px; font-weight: 600; fill: var(--text-1); }
+  .foot { font-size: 10.5px; fill: var(--text-2); }
 </style>
-<rect width="100%" height="100%" rx="8" fill="var(--surface)"/>
-<text class="title" x="16" y="28">Answer quality (F1, higher is better)</text>
-<text class="note" x="16" y="48">Share of the affected files found, balanced against wrong files listed.</text>
-<rect x="16" y="62" width="12" height="12" rx="3" fill="var(--lookup)"/>
-<text class="label" x="34" y="72">Lookup tool</text>
-<rect x="150" y="62" width="12" height="12" rx="3" fill="var(--map)"/>
-<text class="label" x="168" y="72">Map in the prompt</text>
-<rect x="332" y="62" width="12" height="12" rx="3" fill="var(--none)"/>
-<text class="label" x="350" y="72">No help</text>
-<text class="group" x="16" y="108">Navigation: which files are affected if this file changes?</text>
-<text class="note" x="16" y="126">34 tasks on Hono, Next.js Commerce, TypeDI · gemini-3.5-flash-lite</text>
-<line x1="170.0" y1="134" x2="170.0" y2="220" stroke="var(--grid)" stroke-width="1"/>
-<line x1="300.0" y1="134" x2="300.0" y2="220" stroke="var(--grid)" stroke-width="1"/>
-<line x1="430.0" y1="134" x2="430.0" y2="220" stroke="var(--grid)" stroke-width="1"/>
-<line x1="560.0" y1="134" x2="560.0" y2="220" stroke="var(--grid)" stroke-width="1"/>
-<line x1="690.0" y1="134" x2="690.0" y2="220" stroke="var(--grid)" stroke-width="1"/>
-<text class="label" x="160" y="153.5" text-anchor="end">Lookup tool</text>
-<path d="M170.0,138.0 H675.3 Q679.3,138.0 679.3,142.0 V156.0 Q679.3,160.0 675.3,160.0 H170.0 Z" fill="var(--lookup)"/>
-<text class="value" x="687.3" y="153.5">98%</text>
-<text class="label" x="160" y="181.5" text-anchor="end">Map in the prompt</text>
-<path d="M170.0,166.0 H469.2 Q473.2,166.0 473.2,170.0 V184.0 Q473.2,188.0 469.2,188.0 H170.0 Z" fill="var(--map)"/>
-<text class="value" x="481.2" y="181.5">58%</text>
-<text class="label" x="160" y="209.5" text-anchor="end">No help</text>
-<path d="M170.0,194.0 H482.0 Q486.0,194.0 486.0,198.0 V212.0 Q486.0,216.0 482.0,216.0 H170.0 Z" fill="var(--none)"/>
-<text class="value" x="494.0" y="209.5">61%</text>
-<text class="group" x="16" y="260">Cross-language: a Django view changes, which Angular files are affected?</text>
-<text class="note" x="16" y="278">8 tasks on paperless-ngx · gemini-3.6-flash</text>
-<line x1="170.0" y1="286" x2="170.0" y2="344" stroke="var(--grid)" stroke-width="1"/>
-<line x1="300.0" y1="286" x2="300.0" y2="344" stroke="var(--grid)" stroke-width="1"/>
-<line x1="430.0" y1="286" x2="430.0" y2="344" stroke="var(--grid)" stroke-width="1"/>
-<line x1="560.0" y1="286" x2="560.0" y2="344" stroke="var(--grid)" stroke-width="1"/>
-<line x1="690.0" y1="286" x2="690.0" y2="344" stroke="var(--grid)" stroke-width="1"/>
-<text class="label" x="160" y="305.5" text-anchor="end">Lookup tool</text>
-<path d="M170.0,290.0 H686.0 Q690.0,290.0 690.0,294.0 V308.0 Q690.0,312.0 686.0,312.0 H170.0 Z" fill="var(--lookup)"/>
-<text class="value" x="698.0" y="305.5">100%</text>
-<text class="label" x="160" y="333.5" text-anchor="end">No help</text>
-<path d="M170.0,318.0 H620.6 Q624.6,318.0 624.6,322.0 V336.0 Q624.6,340.0 620.6,340.0 H170.0 Z" fill="var(--none)"/>
-<text class="value" x="632.6" y="333.5">87%</text>
-<text class="tick" x="170.0" y="362" text-anchor="middle">0%</text>
-<text class="tick" x="300.0" y="362" text-anchor="middle">25%</text>
-<text class="tick" x="430.0" y="362" text-anchor="middle">50%</text>
-<text class="tick" x="560.0" y="362" text-anchor="middle">75%</text>
-<text class="tick" x="690.0" y="362" text-anchor="middle">100%</text>
+
+<rect x="0.5" y="0.5" width="879" height="361" rx="8" fill="var(--bg)" stroke="var(--border)"/>
+
+<!-- Header -->
+<text class="title" x="28" y="30">Agent benchmark: codearch vs grep</text>
+<text class="sub" x="28" y="48">42 impact-analysis tasks — finding every file affected by a change</text>
+
+<!-- Legend (matches left-to-right bar order: grep -> codearch) -->
+<rect x="594" y="19" width="11" height="11" rx="2" fill="var(--baseline)"/>
+<text class="legend" x="610" y="28.5">Without codearch (grep)</text>
+<rect x="768" y="19" width="11" height="11" rx="2" fill="var(--accent)"/>
+<text class="legend-hi" x="784" y="28.5">codearch</text>
+
+<line x1="28" y1="60" x2="852" y2="60" stroke="var(--border)" stroke-width="1"/>
+
+<!-- ===================================================================== -->
+<!-- PANEL 1: Accuracy (F1) | Plot x: 64..294 (w=230), y: 118..278 (h=160) -->
+<!-- ===================================================================== -->
+<text class="panel" x="179" y="82" text-anchor="middle">Accuracy (F1)</text>
+<text class="panel-sub" x="179" y="97" text-anchor="middle">Higher is better</text>
+
+<line x1="64" y1="118" x2="294" y2="118" stroke="var(--grid)" stroke-width="1"/>
+<line x1="64" y1="158" x2="294" y2="158" stroke="var(--grid)" stroke-width="1"/>
+<line x1="64" y1="198" x2="294" y2="198" stroke="var(--grid)" stroke-width="1"/>
+<line x1="64" y1="238" x2="294" y2="238" stroke="var(--grid)" stroke-width="1"/>
+<line x1="64" y1="278" x2="294" y2="278" stroke="var(--axis)" stroke-width="1.25"/>
+<line x1="64" y1="118" x2="64" y2="278" stroke="var(--axis)" stroke-width="1"/>
+
+<text class="tick" x="56" y="121.5" text-anchor="end">100%</text>
+<text class="tick" x="56" y="161.5" text-anchor="end">75%</text>
+<text class="tick" x="56" y="201.5" text-anchor="end">50%</text>
+<text class="tick" x="56" y="241.5" text-anchor="end">25%</text>
+<text class="tick" x="56" y="281.5" text-anchor="end">0%</text>
+
+<!-- Pair 1: JS/TS impact (x: 82..120, 126..164, center 123) -->
+<path d="M82,278 V183.4 Q82,180.4 85,180.4 H117 Q120,180.4 120,183.4 V278 Z" fill="var(--baseline)"/>
+<text class="val-lo" x="101" y="174.4" text-anchor="middle">61%</text>
+
+<path d="M126,278 V124.2 Q126,121.2 129,121.2 H161 Q164,121.2 164,124.2 V278 Z" fill="var(--accent)"/>
+<text class="val-hi" x="145" y="114.2" text-anchor="middle">98%</text>
+
+<text class="cat" x="123" y="296" text-anchor="middle">JS/TS impact</text>
+<text class="cat-sub" x="123" y="310" text-anchor="middle">34 tasks</text>
+
+<!-- Pair 2: Python -> TS (x: 194..232, 238..276, center 235) -->
+<path d="M194,278 V141.8 Q194,138.8 197,138.8 H229 Q232,138.8 232,141.8 V278 Z" fill="var(--baseline)"/>
+<text class="val-lo" x="213" y="132.8" text-anchor="middle">87%</text>
+
+<path d="M238,278 V121 Q238,118 241,118 H273 Q276,118 276,121 V278 Z" fill="var(--accent)"/>
+<text class="val-hi" x="257" y="111" text-anchor="middle">100%</text>
+
+<text class="cat" x="235" y="296" text-anchor="middle">Python → TS</text>
+<text class="cat-sub" x="235" y="310" text-anchor="middle">8 tasks</text>
+
+<!-- ===================================================================== -->
+<!-- PANEL 2: Context read | Plot x: 342..572 (w=230), y: 118..278 (h=160) -->
+<!-- ===================================================================== -->
+<text class="panel" x="457" y="82" text-anchor="middle">Context read per task</text>
+<text class="panel-sub" x="457" y="97" text-anchor="middle">% of grep baseline · lower is better</text>
+
+<line x1="342" y1="118" x2="572" y2="118" stroke="var(--axis)" stroke-width="1" stroke-dasharray="3 3"/>
+<line x1="342" y1="158" x2="572" y2="158" stroke="var(--grid)" stroke-width="1"/>
+<line x1="342" y1="198" x2="572" y2="198" stroke="var(--grid)" stroke-width="1"/>
+<line x1="342" y1="238" x2="572" y2="238" stroke="var(--grid)" stroke-width="1"/>
+<line x1="342" y1="278" x2="572" y2="278" stroke="var(--axis)" stroke-width="1.25"/>
+<line x1="342" y1="118" x2="342" y2="278" stroke="var(--axis)" stroke-width="1"/>
+
+<text class="tick" x="334" y="121.5" text-anchor="end">100%</text>
+<text class="tick" x="334" y="161.5" text-anchor="end">75%</text>
+<text class="tick" x="334" y="201.5" text-anchor="end">50%</text>
+<text class="tick" x="334" y="241.5" text-anchor="end">25%</text>
+<text class="tick" x="334" y="281.5" text-anchor="end">0%</text>
+
+<!-- Pair 1: JS/TS (5.2k = 100%, 3.5k = 66% -> -34%) -->
+<path d="M360,278 V121 Q360,118 363,118 H395 Q398,118 398,121 V278 Z" fill="var(--baseline)"/>
+<text class="val-lo" x="379" y="111" text-anchor="middle">5.2k</text>
+
+<path d="M404,278 V175.4 Q404,172.4 407,172.4 H439 Q442,172.4 442,175.4 V278 Z" fill="var(--accent)"/>
+<text class="val-hi" x="423" y="166.4" text-anchor="middle">3.5k</text>
+<text class="in-bar" x="423" y="191" text-anchor="middle">−34%</text>
+
+<text class="cat" x="401" y="296" text-anchor="middle">JS/TS impact</text>
+<text class="cat-sub" x="401" y="310" text-anchor="middle">tokens read</text>
+
+<!-- Pair 2: Python -> TS (26.6k = 100%, 11.8k = 44% -> -56%) -->
+<path d="M472,278 V121 Q472,118 475,118 H507 Q510,118 510,121 V278 Z" fill="var(--baseline)"/>
+<text class="val-lo" x="491" y="111" text-anchor="middle">26.6k</text>
+
+<path d="M516,278 V210.6 Q516,207.6 519,207.6 H551 Q554,207.6 554,210.6 V278 Z" fill="var(--accent)"/>
+<text class="val-hi" x="535" y="201.6" text-anchor="middle">11.8k</text>
+<text class="in-bar" x="535" y="226" text-anchor="middle">−56%</text>
+
+<text class="cat" x="513" y="296" text-anchor="middle">Python → TS</text>
+<text class="cat-sub" x="513" y="310" text-anchor="middle">tokens read</text>
+
+<!-- ===================================================================== -->
+<!-- PANEL 3: Billed tokens | Plot x: 620..850 (w=230), y: 118..278 (h=160)-->
+<!-- ===================================================================== -->
+<text class="panel" x="735" y="82" text-anchor="middle">Billed model tokens</text>
+<text class="panel-sub" x="735" y="97" text-anchor="middle">% of grep baseline · lower is better</text>
+
+<line x1="620" y1="118" x2="850" y2="118" stroke="var(--axis)" stroke-width="1" stroke-dasharray="3 3"/>
+<line x1="620" y1="158" x2="850" y2="158" stroke="var(--grid)" stroke-width="1"/>
+<line x1="620" y1="198" x2="850" y2="198" stroke="var(--grid)" stroke-width="1"/>
+<line x1="620" y1="238" x2="850" y2="238" stroke="var(--grid)" stroke-width="1"/>
+<line x1="620" y1="278" x2="850" y2="278" stroke="var(--axis)" stroke-width="1.25"/>
+<line x1="620" y1="118" x2="620" y2="278" stroke="var(--axis)" stroke-width="1"/>
+
+<text class="tick" x="612" y="121.5" text-anchor="end">100%</text>
+<text class="tick" x="612" y="161.5" text-anchor="end">75%</text>
+<text class="tick" x="612" y="201.5" text-anchor="end">50%</text>
+<text class="tick" x="612" y="241.5" text-anchor="end">25%</text>
+<text class="tick" x="612" y="281.5" text-anchor="end">0%</text>
+
+<!-- Pair 1: JS/TS (100% vs 82% -> -18%) -->
+<path d="M638,278 V121 Q638,118 641,118 H673 Q676,118 676,121 V278 Z" fill="var(--baseline)"/>
+<text class="val-lo" x="657" y="111" text-anchor="middle">100%</text>
+
+<path d="M682,278 V149.8 Q682,146.8 685,146.8 H717 Q720,146.8 720,149.8 V278 Z" fill="var(--accent)"/>
+<text class="val-hi" x="701" y="140.8" text-anchor="middle">82%</text>
+<text class="in-bar" x="701" y="166" text-anchor="middle">−18%</text>
+
+<text class="cat" x="679" y="296" text-anchor="middle">JS/TS impact</text>
+<text class="cat-sub" x="679" y="310" text-anchor="middle">input + output</text>
+
+<!-- Pair 2: Python -> TS (100% vs 23% -> -77%) -->
+<path d="M750,278 V121 Q750,118 753,118 H785 Q788,118 788,121 V278 Z" fill="var(--baseline)"/>
+<text class="val-lo" x="769" y="111" text-anchor="middle">100%</text>
+
+<path d="M794,278 V244.2 Q794,241.2 797,241.2 H829 Q832,241.2 832,244.2 V278 Z" fill="var(--accent)"/>
+<text class="val-hi" x="813" y="235.2" text-anchor="middle">23%</text>
+<text class="in-bar" x="813" y="263" text-anchor="middle">−77%</text>
+
+<text class="cat" x="791" y="296" text-anchor="middle">Python → TS</text>
+<text class="cat-sub" x="791" y="310" text-anchor="middle">input + output</text>
+
+<!-- Footer -->
+<line x1="28" y1="326" x2="852" y2="326" stroke="var(--border)" stroke-width="1"/>
+<text class="foot" x="28" y="346">JS/TS: Hono, Next.js Commerce, TypeDI (gemini-3.5-flash-lite) · Python → TS: paperless-ngx (gemini-3.6-flash)</text>
+<text class="foot" x="852" y="346" text-anchor="end">vs tsc: 100% recall, 99.8–100% precision</text>
 </svg>

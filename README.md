@@ -65,11 +65,9 @@ codearch callers --path /tags/     # same, by route path
 
 ## Results
 
-Asked *"if I change this file, which files are affected?"*, agents using codearch found the right files **98%** of the time (**100%** on cross-language tasks), vs **61%** (**87%**) without it — while reading **34–56% less context** and using up to **38x fewer tokens** than grep on transitive impact.
+Asked *"if I change this file, which files are affected?"*, agents using codearch found the right files **98%** of the time (**100%** on cross-language tasks), vs **61%** (**87%**) without it — while reading **34–56% less context** and using **18–77% fewer billed tokens** (up to **38x fewer tokens** than grep on transitive impact).
 
-![Answer quality: lookup tool 98% vs map 58% vs no help 61% on navigation; lookup tool 100% vs no help 87% on cross-language](docs/images/agent-quality.svg)
-
-Tested on Hono, Next.js Commerce, TypeDI, and paperless-ngx (100% recall, 99.8–100% precision against `tsc` on a 245-package monorepo).
+![codearch vs grep: 98% vs 61% accuracy and 34% less context on JS/TS impact; 100% vs 87% accuracy and 56% less context on Python to TS routes](docs/images/agent-quality.svg)
 
 ## License
 
