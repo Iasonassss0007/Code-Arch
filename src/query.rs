@@ -57,6 +57,31 @@ pub fn parse_routes(markdown: &str) -> RouteMap {
     let mut out: RouteMap = BTreeMap::new();
     let mut view: Option<String> = None;
     for line in markdown.lines() {
+        // Compact single-line format: `view @ file [r1, r2] ← c1, c2`
+        if let Some((left, callers_raw)) = line.split_once(ARROW)
+            && let Some((head, routes_bracket)) = left.rsplit_once(" [")
+            && let Some(routes_raw) = routes_bracket.strip_suffix(']')
+            && let Some((name, file)) = head.split_once(" @ ")
+        {
+            let routes = routes_raw
+                .split(", ")
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            let callers = callers_raw
+                .split(", ")
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            out.entry(name.to_string()).or_default().push(RouteEntry {
+                file: file.to_string(),
+                routes,
+                callers,
+            });
+            view = None;
+            continue;
+        }
+        // Legacy multi-line format: `## `view` — `file``
         if let Some(rest) = line.strip_prefix("## `") {
             view = rest.split_once('`').map(|(name, tail)| {
                 let file = tail.split('`').nth(1).unwrap_or_default().to_string();

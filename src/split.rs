@@ -6,8 +6,8 @@ use crate::types::FileId;
 use std::collections::{HashMap, HashSet};
 
 pub const COARSE_GAMMA: f64 = 0.5;
-pub const DOMAIN_BUDGET_MIN: usize = 300;
-pub const DOMAIN_BUDGET_MAX: usize = 1200;
+pub const DOMAIN_BUDGET_MIN: usize = 180;
+pub const DOMAIN_BUDGET_MAX: usize = 700;
 
 const ROUTING_STOP: &[&str] = &[
     "src", "lib", "index", "test", "tests", "spec", "app", "main", "init",
@@ -212,7 +212,7 @@ pub fn routing_terms(units: &[CoarseUnit], rels: &[String], extra: &[Vec<String>
             }
             let mut ranked: Vec<(&str, usize)> = freq.into_iter().collect();
             ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-            ranked.into_iter().take(8).map(|(t, _)| t.to_string()).collect()
+            ranked.into_iter().take(5).map(|(t, _)| t.to_string()).collect()
         })
         .collect()
 }

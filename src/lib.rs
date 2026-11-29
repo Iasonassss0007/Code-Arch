@@ -569,7 +569,8 @@ mod tests {
         write_rel(&sroot, "misc/a.ts", "export const a = 1;\n");
         write_rel(&sroot, "misc/b.ts", "export const b = 2;\n");
         let flat = run(&Options { root: sroot.clone(), out: Some(tmp.join("sf.md")), codearch_dir: Some(tmp.join("sfs")), write_index: false, no_git: true, ..Options::default() }).unwrap();
-        let sp_opts = Options { root: sroot.clone(), out: Some(tmp.join("s.md")), codearch_dir: Some(tmp.join("ss")), no_git: true, budget: flat.map_tokens - 1, ..Options::default() };
+        assert!(!flat.split);
+        let sp_opts = Options { root: sroot.clone(), out: Some(tmp.join("s.md")), codearch_dir: Some(tmp.join("ss")), no_git: true, budget: 1, ..Options::default() };
         let sp1 = run(&sp_opts).unwrap();
         let sp2 = run(&sp_opts).unwrap();
         assert!(sp1.split && sp2.split);

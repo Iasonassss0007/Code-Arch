@@ -229,16 +229,16 @@ fn shadowed(key: &[&str], seqs: &[Vec<&str>], all_keys: &HashSet<Vec<String>>) -
 }
 
 pub fn routes_markdown(inv: &Inventory, links: &[RouteLink]) -> String {
-    let mut s = String::from(
-        "# Route callers\n\nBackend views and the frontend files whose request strings name \
-         every segment of the view's route (mount prefix such as `api/` dropped). Static evidence: \
-         string-built URLs can be missed or over-matched.\n",
-    );
+    let mut s = String::from("# Routes\n");
     for l in links {
-        s.push_str(&format!("\n## `{}` — `{}`\n\nRoutes: {}\n\n", l.view, inv.get(l.view_file).rel, l.routes.iter().map(|r| format!("`{r}`")).collect::<Vec<_>>().join(", ")));
-        for c in &l.callers {
-            s.push_str(&format!("- `{}`\n", inv.get(*c).rel));
-        }
+        let callers: Vec<&str> = l.callers.iter().map(|c| inv.get(*c).rel.as_str()).collect();
+        s.push_str(&format!(
+            "{} @ {} [{}] ← {}\n",
+            l.view,
+            inv.get(l.view_file).rel,
+            l.routes.join(", "),
+            callers.join(", ")
+        ));
     }
     s
 }
@@ -308,6 +308,6 @@ mod tests {
         assert_eq!(callers("ChatView"), vec!["ui/chat.ts"]);
         assert_eq!(callers("DocView"), vec!["ui/doc.ts"]);
         assert!(callers("AmbigView").is_empty());
-        assert!(routes_markdown(&inv, &links).contains("## `TagViewSet` — `src/views.py`"));
+        assert!(routes_markdown(&inv, &links).contains("TagViewSet @ src/views.py ["));
     }
 }

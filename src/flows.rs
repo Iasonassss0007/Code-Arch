@@ -47,10 +47,20 @@ pub fn domain_flows(
 ) -> Vec<Flow> {
     let member_set: HashSet<FileId> = members.iter().copied().collect();
     let floor = score_floor(members, scores);
-    entries
-        .iter()
-        .filter_map(|(entry, label)| walk(*entry, label, &member_set, g, scores, rels, floor))
-        .collect()
+    let mut out: Vec<Flow> = Vec::new();
+    for (entry, label) in entries {
+        if let Some(flow) = walk(*entry, label, &member_set, g, scores, rels, floor) {
+            if let Some(existing) = out.iter_mut().find(|f| f.path == flow.path && f.leaves == flow.leaves) {
+                if !existing.entry_label.split(", ").any(|l| l == flow.entry_label) {
+                    existing.entry_label.push_str(", ");
+                    existing.entry_label.push_str(&flow.entry_label);
+                }
+            } else {
+                out.push(flow);
+            }
+        }
+    }
+    out
 }
 
 /// Bottom quartile of member scores. Below this a node is not stepped onto.
