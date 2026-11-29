@@ -15,7 +15,28 @@
 use crate::git::CoChange;
 use crate::inventory::Inventory;
 use crate::resolve::Resolution;
+use rayon::prelude::*;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+#[derive(Default)]
+struct FnvHasher(u64);
+impl Hasher for FnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 { 0xcbf29ce484222325 } else { self.0 };
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        self.0 = h;
+    }
+}
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FnvHasher>>;
 
 /// Strong, directional, ground truth.
 pub const W_IMPORT: f64 = 1.00;
@@ -120,9 +141,49 @@ pub fn build_with_semantic(
     semantic: &[(usize, usize)],
 ) -> CodeGraph {
     let n = inv.len();
-    let mut weights: HashMap<(usize, usize), f64> = HashMap::new();
-    let mut out_edges = vec![Vec::new(); n];
-    let mut in_edges = vec![Vec::new(); n];
+    let mut out_deg = vec![0u32; n];
+    let mut in_deg = vec![0u32; n];
+    for &(from, to) in &res.edges {
+        if from < n && to < n && from != to {
+            out_deg[from] += 1;
+            in_deg[to] += 1;
+        }
+    }
+    for &(a, b) in contracts.iter().chain(semantic.iter()) {
+        if a < n && b < n && a != b {
+            out_deg[a] += 1;
+            out_deg[b] += 1;
+            in_deg[a] += 1;
+            in_deg[b] += 1;
+        }
+    }
+    let mut out_edges: Vec<Vec<usize>> = out_deg.into_iter().map(|d| Vec::with_capacity(d as usize)).collect();
+    let mut in_edges: Vec<Vec<usize>> = in_deg.into_iter().map(|d| Vec::with_capacity(d as usize)).collect();
+
+    // Directory adjacency: group consecutive runs by dir to minimize map lookups.
+    let mut by_dir: FastMap<&str, Vec<usize>> = FastMap::with_capacity_and_hasher(n / 8 + 1, Default::default());
+    let mut idx = 0;
+    while idx < inv.files.len() {
+        let dir = inv.files[idx].dir();
+        let start = idx;
+        idx += 1;
+        while idx < inv.files.len() && inv.files[idx].dir() == dir {
+            idx += 1;
+        }
+        let bucket = by_dir.entry(dir).or_insert_with(|| Vec::with_capacity(idx - start));
+        for f in &inv.files[start..idx] {
+            bucket.push(f.id);
+        }
+    }
+    let dir_edge_est: usize = by_dir
+        .values()
+        .filter(|m| m.len() >= 2 && m.len() <= DIR_CLIQUE_MAX)
+        .map(|m| m.len() * (m.len() - 1) / 2)
+        .sum();
+
+    let mut raw_edges: Vec<(u64, f64)> = Vec::with_capacity(
+        res.edges.len() + contracts.len() + semantic.len() + cc.pairs.len() + dir_edge_est,
+    );
 
     for &(from, to) in &res.edges {
         if from >= n || to >= n || from == to {
@@ -130,13 +191,10 @@ pub fn build_with_semantic(
         }
         out_edges[from].push(to);
         in_edges[to].push(from);
-        *weights.entry(key(from, to)).or_insert(0.0) += W_IMPORT;
+        raw_edges.push((pack_edge(from, to), W_IMPORT));
     }
 
-    // Contracts: the one coupling imports cannot see. Both directions enter
-    // the directed edges — flows, fan-in and cluster coupling all traverse
-    // them — at a weight below co-change because the evidence is lexical.
-    let mut fused_contracts = Vec::with_capacity(contracts.len());
+    let mut fused_contracts = Vec::with_capacity(contracts.len() + semantic.len());
     for &(a, b) in contracts {
         if a >= n || b >= n || a == b {
             continue;
@@ -145,12 +203,11 @@ pub fn build_with_semantic(
         out_edges[b].push(a);
         in_edges[a].push(b);
         in_edges[b].push(a);
-        *weights.entry(key(a, b)).or_insert(0.0) += W_CONTRACT;
-        fused_contracts.push(key(a, b));
+        let (lo, hi) = key(a, b);
+        raw_edges.push((((lo as u64) << 32) | (hi as u64), W_CONTRACT));
+        fused_contracts.push((lo, hi));
     }
 
-    // Semantic contracts: same coupling, weaker claim. Same ceiling
-    // invariant — never into the import index, and here sub-import weight.
     for &(a, b) in semantic {
         if a >= n || b >= n || a == b {
             continue;
@@ -159,60 +216,88 @@ pub fn build_with_semantic(
         out_edges[b].push(a);
         in_edges[a].push(b);
         in_edges[b].push(a);
-        *weights.entry(key(a, b)).or_insert(0.0) += W_CONTRACT_SEMANTIC;
-        let k = key(a, b);
-        // One edge per pair regardless of evidence kind: the pair is the
-        // claim, not its multiplicity.
-        if !fused_contracts.contains(&k) {
-            fused_contracts.push(k);
-        }
+        let (lo, hi) = key(a, b);
+        raw_edges.push((((lo as u64) << 32) | (hi as u64), W_CONTRACT_SEMANTIC));
+        fused_contracts.push((lo, hi));
     }
 
-    // Co-change: files that keep changing together are coupled whether or not
-    // either imports the other. Weights arrive normalized to (0, 1].
     let mut cochange = Vec::with_capacity(cc.pairs.len());
     for &((i, j), w) in &cc.pairs {
-        if i >= n || j >= n || i == j {
+        if i >= n || j >= n || i == j || !w.is_finite() || w <= 0.0 {
             continue;
         }
-        *weights.entry(key(i, j)).or_insert(0.0) += W_COCHANGE * w;
-        cochange.push(key(i, j));
+        let (lo, hi) = key(i, j);
+        raw_edges.push((((lo as u64) << 32) | (hi as u64), W_COCHANGE * w));
+        cochange.push((lo, hi));
     }
+    cochange.sort_unstable();
+    cochange.dedup();
+    fused_contracts.sort_unstable();
+    fused_contracts.dedup();
 
-    // Directory adjacency: files that sit together usually belong together,
-    // but only weakly, and only where the directory is small enough that
-    // co-location actually means something.
-    let mut by_dir: HashMap<&str, Vec<usize>> = HashMap::new();
-    for f in &inv.files {
-        by_dir.entry(f.dir()).or_default().push(f.id);
-    }
     for members in by_dir.values() {
         if members.len() < 2 || members.len() > DIR_CLIQUE_MAX {
             continue;
         }
         for (a, &i) in members.iter().enumerate() {
             for &j in &members[a + 1..] {
-                *weights.entry(key(i, j)).or_insert(0.0) += W_DIRECTORY;
+                raw_edges.push((pack_edge(i, j), W_DIRECTORY));
             }
         }
     }
 
-    let mut adj = vec![Vec::new(); n];
-    // Sorted for reproducibility: HashMap iteration order is not stable.
-    let mut pairs: Vec<((usize, usize), f64)> = weights.into_iter().collect();
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
-    for ((i, j), w) in pairs {
+    // Parallel sort on packed u64 keys + in-place merge + exact degree pre-allocation.
+    if raw_edges.len() > 2048 {
+        raw_edges.par_sort_unstable_by_key(|&(k, _)| k);
+    } else {
+        raw_edges.sort_unstable_by_key(|&(k, _)| k);
+    }
+
+    let mut deg = vec![0u32; n];
+    let merged_len = if raw_edges.is_empty() {
+        0
+    } else {
+        let mut write = 0usize;
+        let (mut cur_k, mut cur_w) = raw_edges[0];
+        for read in 1..raw_edges.len() {
+            let (k, w) = raw_edges[read];
+            if k == cur_k {
+                cur_w += w;
+            } else {
+                raw_edges[write] = (cur_k, cur_w);
+                write += 1;
+                deg[(cur_k >> 32) as usize] += 1;
+                deg[(cur_k & 0xFFFF_FFFF) as usize] += 1;
+                cur_k = k;
+                cur_w = w;
+            }
+        }
+        raw_edges[write] = (cur_k, cur_w);
+        write += 1;
+        deg[(cur_k >> 32) as usize] += 1;
+        deg[(cur_k & 0xFFFF_FFFF) as usize] += 1;
+        write
+    };
+
+    let mut adj: Vec<Vec<(usize, f64)>> = deg.into_iter().map(|d| Vec::with_capacity(d as usize)).collect();
+    for &(k, w) in &raw_edges[..merged_len] {
+        let i = (k >> 32) as usize;
+        let j = (k & 0xFFFF_FFFF) as usize;
         adj[i].push((j, w));
         adj[j].push((i, w));
     }
 
     for row in &mut out_edges {
-        row.sort_unstable();
-        row.dedup();
+        if row.len() > 1 {
+            row.sort_unstable();
+            row.dedup();
+        }
     }
     for row in &mut in_edges {
-        row.sort_unstable();
-        row.dedup();
+        if row.len() > 1 {
+            row.sort_unstable();
+            row.dedup();
+        }
     }
 
     CodeGraph {
@@ -223,6 +308,12 @@ pub fn build_with_semantic(
         cochange,
         contracts: fused_contracts,
     }
+}
+
+#[inline]
+fn pack_edge(a: usize, b: usize) -> u64 {
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+    ((lo as u64) << 32) | (hi as u64)
 }
 
 fn key(a: usize, b: usize) -> (usize, usize) {
