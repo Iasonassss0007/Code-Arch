@@ -273,7 +273,7 @@ fn mono_callers_without_routes_exits_2() {
     assert_eq!(out.status.code(), Some(2), "mono callers exit");
     let stderr = stderr_text(&out);
     let expected = format!(
-        "the index under {} has no Python route declarations with frontend callers (Django, Flask, or FastAPI)",
+        "the index under {} has no backend route declarations with frontend callers (Django, Flask, FastAPI, Express, Hono, Fastify, Next.js, or NestJS)",
         scratch.path.join(".codearch").display()
     );
     assert!(
@@ -800,4 +800,107 @@ fn impact_cli_bridges_xlang_routes_tests_only_and_git_diff() {
     let diff_out = query(&scratch.path, &["impact", "--diff", "--tests-only", "--refresh"]);
     assert_eq!(diff_out.status.code(), Some(0), "impact --diff: {}", stderr_text(&diff_out));
     assert_eq!(diff_out.stdout, b"frontend/list.test.ts\n");
+}
+
+#[test]
+fn express_and_hono_mounted_routes_connect_to_frontend_callers_and_impact() {
+    let scratch = Scratch::new("ts-express-hono");
+    write_file(
+        &scratch.path.join("server/users.ts"),
+        "import { Router } from 'express';\n\
+         export const usersRouter = Router();\n\
+         export function listUsers(req: any, res: any) { return res.json([]); }\n\
+         usersRouter.get('/', listUsers);\n",
+    );
+    write_file(
+        &scratch.path.join("server/app.ts"),
+        "import express from 'express';\n\
+         import { usersRouter } from './users';\n\
+         const app = express();\n\
+         app.use('/api/v1/users', usersRouter);\n",
+    );
+    write_file(
+        &scratch.path.join("server/hono_orders.ts"),
+        "import { Hono } from 'hono';\n\
+         const api = new Hono().basePath('/api/v2');\n\
+         api.get('/orders', (c) => c.json([]));\n",
+    );
+    write_file(
+        &scratch.path.join("web/users.ts"),
+        "export function fetchUsers() { return fetch('/api/v1/users'); }\n",
+    );
+    write_file(
+        &scratch.path.join("web/users.test.ts"),
+        "import { fetchUsers } from './users';\nexport const t = fetchUsers;\n",
+    );
+    write_file(
+        &scratch.path.join("web/orders.ts"),
+        "export function fetchOrders() { return fetch('/api/v2/orders'); }\n",
+    );
+    index(&scratch.path);
+
+    let by_view = query(&scratch.path, &["callers", "listUsers", "--json"]);
+    assert_eq!(by_view.status.code(), Some(0), "express callers: {}", stderr_text(&by_view));
+    let val: serde_json::Value = serde_json::from_slice(&by_view.stdout).expect("express json");
+    assert_eq!(json_callers(&val), vec!["web/users.ts"]);
+
+    let hono_out = query(&scratch.path, &["callers", "--path", "/api/v2/orders", "--json"]);
+    assert_eq!(hono_out.status.code(), Some(0), "hono callers: {}", stderr_text(&hono_out));
+    let hono_val: serde_json::Value = serde_json::from_slice(&hono_out.stdout).expect("hono json");
+    assert_eq!(json_callers(&hono_val), vec!["web/orders.ts"]);
+
+    // Full-stack JS/TS impact: editing Express handler reaches frontend test via route.
+    let imp = query(&scratch.path, &["impact", "server/users.ts", "--tests-only"]);
+    assert_eq!(imp.status.code(), Some(0), "express impact: {}", stderr_text(&imp));
+    assert_eq!(imp.stdout, b"web/users.test.ts\n");
+}
+
+#[test]
+fn nextjs_app_router_and_nestjs_controller_routes_connect() {
+    let scratch = Scratch::new("ts-next-nest");
+    write_file(
+        &scratch.path.join("app/api/orders/[id]/route.ts"),
+        "export async function GET() { return Response.json({ ok: true }); }\n",
+    );
+    write_file(
+        &scratch.path.join("pages/api/health.ts"),
+        "export default function handler(req: any, res: any) { res.status(200).end(); }\n",
+    );
+    write_file(
+        &scratch.path.join("src/billing.controller.ts"),
+        "import { Controller, Post } from '@nestjs/common';\n\
+         @Controller('api/billing')\n\
+         export class BillingController {\n\
+           @Post('charge')\n\
+           charge() { return { ok: true }; }\n\
+         }\n",
+    );
+    write_file(
+        &scratch.path.join("components/order.ts"),
+        "export function loadOrder(id: string) { return fetch(`/api/orders/${id}`); }\n",
+    );
+    write_file(
+        &scratch.path.join("components/status.ts"),
+        "export function checkHealth() { return fetch('/api/health'); }\n",
+    );
+    write_file(
+        &scratch.path.join("components/checkout.ts"),
+        "export function pay() { return fetch('/api/billing/charge', { method: 'POST' }); }\n",
+    );
+    index(&scratch.path);
+
+    let next_app = query(&scratch.path, &["callers", "--path", "/api/orders/42", "--json"]);
+    assert_eq!(next_app.status.code(), Some(0), "next app callers: {}", stderr_text(&next_app));
+    let next_val: serde_json::Value = serde_json::from_slice(&next_app.stdout).expect("next json");
+    assert_eq!(json_callers(&next_val), vec!["components/order.ts"]);
+
+    let next_pages = query(&scratch.path, &["callers", "--path", "/api/health", "--json"]);
+    assert_eq!(next_pages.status.code(), Some(0), "next pages callers: {}", stderr_text(&next_pages));
+    let pages_val: serde_json::Value = serde_json::from_slice(&next_pages.stdout).expect("pages json");
+    assert_eq!(json_callers(&pages_val), vec!["components/status.ts"]);
+
+    let nest = query(&scratch.path, &["callers", "BillingController.charge", "--json"]);
+    assert_eq!(nest.status.code(), Some(0), "nest callers: {}", stderr_text(&nest));
+    let nest_val: serde_json::Value = serde_json::from_slice(&nest.stdout).expect("nest json");
+    assert_eq!(json_callers(&nest_val), vec!["components/checkout.ts"]);
 }

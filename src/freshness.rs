@@ -154,6 +154,14 @@ fn acquire_rebuild_lock(
                 }
                 std::thread::sleep(LOCK_POLL);
             }
+            // On Windows, opening a lock file while a peer is unlinking it can
+            // transiently return PermissionDenied (STATUS_DELETE_PENDING).
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if std::time::Instant::now() >= deadline {
+                    return LockOutcome::IoError(e.to_string());
+                }
+                std::thread::sleep(LOCK_POLL);
+            }
             Err(e) => return LockOutcome::IoError(e.to_string()),
         }
     }

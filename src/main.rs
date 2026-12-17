@@ -283,7 +283,7 @@ fn run_command(command: &Commands) -> i32 {
                 Ok(t) => t,
                 Err(e) => {
                     if dir.join("imports.md").exists() && !dir.join("routes.md").exists() {
-                        eprintln!("the index under {} has no Python route declarations with frontend callers (Django, Flask, or FastAPI)", dir.display());
+                        eprintln!("the index under {} has no backend route declarations with frontend callers (Django, Flask, FastAPI, Express, Hono, Fastify, Next.js, or NestJS)", dir.display());
                     } else {
                         eprintln!("{e}");
                     }

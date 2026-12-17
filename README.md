@@ -5,7 +5,7 @@ Local code-graph MCP server for AI coding agents — TypeScript, JavaScript, and
 Gives agents four instant lookups without grepping:
 - **`importers`** — every file that imports a file, directly or transitively
 - **`deps`** — every first-party file a file imports
-- **`route_callers`** — frontend files calling a Django, Flask, or FastAPI route (by view name or route path)
+- **`route_callers`** — frontend files calling a backend route (Django, Flask, FastAPI, Express, Hono, Fastify, Next.js, or NestJS — by handler name or route path)
 - **`impact`** — combined blast radius for changed files or `git diff`: affected source files, affected tests (`--tests-only`), and cross-language route callers
 
 Indexes automatically on first call, refreshes when files change, and stores its cache outside your repo so `git status` stays clean.

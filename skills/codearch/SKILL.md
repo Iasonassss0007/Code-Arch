@@ -1,6 +1,6 @@
 ---
 name: codearch
-description: Find who imports a file, what a file imports, and which frontend files call a backend route, from a static code graph instead of grep. Use in TypeScript, JavaScript, or Python repositories (including .vue/.svelte scripts and monorepos) before changing a file, when tracing the impact of a change, or when linking a Django, Flask, or FastAPI route to its TypeScript callers.
+description: Find who imports a file, what a file imports, which frontend files call a backend route, and the blast radius / affected tests of changes, from a static code graph instead of grep. Use in TypeScript, JavaScript, or Python repositories (including .vue/.svelte scripts and monorepos) before changing a file, when tracing impact, or when linking Django, Flask, FastAPI, Express, Hono, Fastify, Next.js, or NestJS routes to frontend callers.
 ---
 
 # codearch

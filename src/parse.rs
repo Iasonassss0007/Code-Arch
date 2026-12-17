@@ -263,7 +263,19 @@ pub fn parse_one_treesitter(parsers: &mut Parsers, id: FileId, lang: Language, s
     } else {
         HashMap::new()
     };
-    let visit_ctx = VisitCtx { src, py: lang.is_python(), py_router_prefixes: &py_router_prefixes };
+    let ts_has_backend_fw = !lang.is_python() && ts_has_backend_framework(src);
+    let ts_router_prefixes = if !lang.is_python() && src.contains("basePath") {
+        ts_router_prefixes(root, src)
+    } else {
+        HashMap::new()
+    };
+    let visit_ctx = VisitCtx {
+        src,
+        py: lang.is_python(),
+        py_router_prefixes: &py_router_prefixes,
+        ts_has_backend_fw,
+        ts_router_prefixes: &ts_router_prefixes,
+    };
     visit(root, &visit_ctx, false, false, 0, &mut out);
     sort_dedup(&mut out.urls);
     if lang.is_python() {
@@ -271,6 +283,9 @@ pub fn parse_one_treesitter(parsers: &mut Parsers, id: FileId, lang: Language, s
             python_routes(root, src, &[], &mut out.routes, &mut out.includes, 0);
         }
     } else {
+        if src.contains("@Controller") {
+            ts_nest_routes(root, src, &mut out.routes);
+        }
         out.http = HTTP_MARKERS.iter().any(|m| src.contains(m));
         sort_dedup(&mut out.url_segments);
         sort_dedup(&mut out.url_segment_seqs);
@@ -336,6 +351,15 @@ fn fast_parse_ts(id: FileId, lang: Language, src: &str) -> Option<FileParse> {
         || src.contains("navigate")
         || src.contains("replace(")
         || src.contains(".get(")
+        || src.contains(".post(")
+        || src.contains(".put(")
+        || src.contains(".patch(")
+        || src.contains(".delete(")
+        || src.contains(".all(")
+        || src.contains(".route(")
+        || src.contains(".use(")
+        || src.contains(".basePath(")
+        || src.contains("@Controller")
         || src.contains("path:")
         || src.contains("redirectTo:")
         || src.contains("routerLink:")
@@ -717,6 +741,13 @@ pub fn route_segments(raw: &str) -> Vec<String> {
         } else if c == '\\' {
             flush(&mut cur, &mut out);
             i += 1;
+        } else if c == ':' && cur.is_empty() && (i == 0 || chars[i - 1] == '/') {
+            // Skip Express / Hono / Fastify / NestJS path parameters (`:id`, `:userId`).
+            while i + 1 < chars.len()
+                && (chars[i + 1].is_ascii_alphanumeric() || chars[i + 1] == '_' || chars[i + 1] == '-')
+            {
+                i += 1;
+            }
         } else if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
             cur.push(c);
         } else {
@@ -785,6 +816,8 @@ struct VisitCtx<'a> {
     src: &'a str,
     py: bool,
     py_router_prefixes: &'a HashMap<String, Vec<String>>,
+    ts_has_backend_fw: bool,
+    ts_router_prefixes: &'a HashMap<String, Vec<String>>,
 }
 
 fn visit(
@@ -807,11 +840,12 @@ fn visit(
     let skip_args = kind == "call_expression" && call_args_are_non_request(node, src);
     let router_value = router_path_value(node, src);
     let subscript_index = (kind == "subscript_expression").then(|| node.child_by_field_name("index")).flatten();
-    let in_type_literal = kind == "literal_type";
+    let in_type_literal = kind == "literal_type" || (!py && kind == "decorator");
     let augmented = (!py && kind == "module")
         .then(|| node.child_by_field_name("name"))
         .flatten()
         .filter(|n| n.kind() == "string");
+    let mut skip_first_arg_id: Option<usize> = None;
 
     if py {
         visit_python(node, src, line, py_router_prefixes, out);
@@ -837,7 +871,18 @@ fn visit(
             if let Some(spec) = import_call_specifier(node, src) {
                 out.refs.push(RawRef { specifier: spec, line });
             }
-            if let Some(u) = ts_first_string_arg(node, src).filter(|r| r.starts_with('/')).and_then(|r| normalize_url(&r)) {
+            let mut is_route_decl = false;
+            if let Some(mount) = ts_router_mount(node, src, ctx.ts_has_backend_fw) {
+                out.router_mounts.push(mount);
+                is_route_decl = true;
+            }
+            if let Some(route) = ts_route_from_call(node, src, ctx.ts_has_backend_fw, ctx.ts_router_prefixes) {
+                out.routes.push(route);
+                is_route_decl = true;
+            }
+            if is_route_decl {
+                skip_first_arg_id = ts_first_arg_node(node).map(|n| n.id());
+            } else if let Some(u) = ts_first_string_arg(node, src).filter(|r| r.starts_with('/')).and_then(|r| normalize_url(&r)) {
                 out.urls.push(u);
             }
         }
@@ -880,10 +925,19 @@ fn visit(
             || kind == "import_require_clause"
             || (is_source && source.is_some_and(|s| s.id() == child.id()))
             || ((is_import_call || skip_args) && arguments.is_some_and(|a| a.id() == child.id()))
+            || skip_first_arg_id.is_some_and(|id| id == child.id())
             || augmented.is_some_and(|n| n.id() == child.id())
             || subscript_index.is_some_and(|ix| ix.id() == child.id())
             || router_value.is_some_and(|v| v.id() == child.id())
             || in_type_literal;
+        if skip_first_arg_id.is_some() && arguments.is_some_and(|a| a.id() == child.id()) {
+            let mut arg_cur = child.walk();
+            for arg in child.children(&mut arg_cur) {
+                let arg_spec = child_spec || skip_first_arg_id.is_some_and(|id| id == arg.id());
+                visit(arg, ctx, in_export || kind == EXPORT_NODE, arg_spec, depth + 2, out);
+            }
+            continue;
+        }
         visit(child, ctx, in_export || kind == EXPORT_NODE, child_spec, depth + 1, out);
     }
 }
@@ -1216,6 +1270,237 @@ fn is_interesting_symbol(name: &str, kind: SymbolKind) -> bool {
         }
 }
 
+const TS_BACKEND_MARKERS: &[&str] = &[
+    "express", "hono", "fastify", "koa", "polka", "restify", "Router(", "new Hono",
+];
+const TS_CLIENT_RECEIVERS: &[&str] = &[
+    "axios", "http", "httpclient", "fetch", "got", "ky", "superagent", "request",
+    "client", "apiclient", "$http", "$axios",
+];
+const TS_ROUTE_METHODS: &[&str] = &["get", "post", "put", "patch", "delete", "all"];
+
+fn ts_has_backend_framework(src: &str) -> bool {
+    TS_BACKEND_MARKERS.iter().any(|m| src.contains(m))
+}
+
+fn ts_first_arg_node(call: Node) -> Option<Node> {
+    let args = call.child_by_field_name("arguments")?;
+    let mut cur = args.walk();
+    args.named_children(&mut cur).next()
+}
+
+fn ts_call_args<'a>(call: Node<'a>) -> Vec<Node<'a>> {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return Vec::new();
+    };
+    let mut cur = args.walk();
+    args.named_children(&mut cur).collect()
+}
+
+fn ts_is_router_receiver(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    matches!(low.as_str(), "app" | "router" | "server" | "fastify" | "hono" | "r" | "v1" | "v2")
+        || low.ends_with("router")
+        || low.ends_with("routes")
+        || low.ends_with("app")
+        || low.ends_with("server")
+}
+
+fn ts_receiver_leaf<'a>(obj: Node<'a>, src: &'a str) -> Option<&'a str> {
+    let text = node_text(obj, src)?.trim();
+    text.rsplit('.').next().map(str::trim)
+}
+
+fn ts_router_prefixes(root: Node, src: &str) -> HashMap<String, Vec<String>> {
+    let (mut map, mut stack) = (HashMap::new(), vec![root]);
+    while let Some(node) = stack.pop() {
+        if node.kind() == "variable_declarator" {
+            if let (Some(name_node), Some(val)) = (node.child_by_field_name("name"), node.child_by_field_name("value"))
+                && name_node.kind() == "identifier"
+                && val.kind() == "call_expression"
+                && let Some(callee) = val.child_by_field_name("function").filter(|c| c.kind() == "member_expression")
+                && callee.child_by_field_name("property").and_then(|p| node_text(p, src)) == Some("basePath")
+                && let Some(var) = node_text(name_node, src)
+                && let Some(prefix) = ts_first_string_arg(val, src)
+            {
+                let segs = route_segments(&prefix);
+                if !segs.is_empty() {
+                    map.insert(var.to_string(), segs);
+                }
+            }
+            continue;
+        }
+        let mut cur = node.walk();
+        stack.extend(node.children(&mut cur).filter(|c| c.is_named()));
+    }
+    map
+}
+
+fn ts_router_mount(call: Node, src: &str, has_backend_fw: bool) -> Option<RouterMount> {
+    let callee = call.child_by_field_name("function").filter(|c| c.kind() == "member_expression")?;
+    let method = node_text(callee.child_by_field_name("property")?, src)?;
+    if !matches!(method, "use" | "route") {
+        return None;
+    }
+    let recv = ts_receiver_leaf(callee.child_by_field_name("object")?, src)?;
+    if !has_backend_fw && !ts_is_router_receiver(recv) {
+        return None;
+    }
+    let args = ts_call_args(call);
+    if args.len() < 2 {
+        return None;
+    }
+    let prefix = string_value(args[0], src)?;
+    if !prefix.starts_with('/') {
+        return None;
+    }
+    let segments = route_segments(&prefix);
+    if segments.is_empty() {
+        return None;
+    }
+    let last = *args.last()?;
+    let target = match last.kind() {
+        "identifier" => node_text(last, src)?,
+        "member_expression" => node_text(last, src)?.split('.').next()?.trim(),
+        _ => return None,
+    };
+    is_identifier(target).then(|| RouterMount { segments, target: target.to_string() })
+}
+
+fn ts_route_from_call(
+    call: Node,
+    src: &str,
+    has_backend_fw: bool,
+    router_prefixes: &HashMap<String, Vec<String>>,
+) -> Option<Route> {
+    let callee = call.child_by_field_name("function").filter(|c| c.kind() == "member_expression")?;
+    let method = node_text(callee.child_by_field_name("property")?, src)?;
+    if !TS_ROUTE_METHODS.contains(&method) {
+        return None;
+    }
+    let recv = ts_receiver_leaf(callee.child_by_field_name("object")?, src)?;
+    let recv_low = recv.to_ascii_lowercase();
+    if TS_CLIENT_RECEIVERS.contains(&recv_low.as_str()) || (!has_backend_fw && recv_low == "api") {
+        return None;
+    }
+    let args = ts_call_args(call);
+    if args.len() < 2 {
+        return None;
+    }
+    let raw_path = string_value(args[0], src)?;
+    let prefix = router_prefixes.get(recv).map_or(&[][..], Vec::as_slice);
+    if !raw_path.starts_with('/') && !(raw_path.is_empty() && (!prefix.is_empty() || has_backend_fw)) {
+        return None;
+    }
+
+    let last = *args.last()?;
+    let is_inline = matches!(last.kind(), "arrow_function" | "function_expression");
+    let named_handler = match last.kind() {
+        "identifier" => node_text(last, src).filter(|t| is_identifier(t)),
+        "member_expression" => node_text(last, src).and_then(|t| t.rsplit('.').next()).filter(|t| is_identifier(t)),
+        _ => None,
+    };
+    if !is_inline && !(named_handler.is_some() && (has_backend_fw || ts_is_router_receiver(recv))) {
+        return None;
+    }
+
+    let mut segments = prefix.to_vec();
+    segments.extend(route_segments(&raw_path));
+    let view = match named_handler {
+        Some(h) => h.to_string(),
+        None => {
+            let label = if segments.is_empty() {
+                raw_path.clone()
+            } else {
+                format!("/{}", segments.join("/"))
+            };
+            format!("{} {label}", method.to_ascii_uppercase())
+        }
+    };
+    Some(Route { segments, view })
+}
+
+fn ts_decorator_call<'a>(dec: Node<'a>, src: &'a str) -> Option<(&'a str, Option<String>)> {
+    let mut cur = dec.walk();
+    let call = dec.named_children(&mut cur).find(|c| c.kind() == "call_expression")?;
+    let name = call.child_by_field_name("function").and_then(|f| node_text(f, src))?.rsplit('.').next()?;
+    let arg = ts_first_string_arg(call, src);
+    Some((name, arg))
+}
+
+fn ts_nest_routes(root: Node, src: &str, out: &mut Vec<Route>) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "class_declaration" {
+            let mut decs = Vec::new();
+            let mut cur = node.walk();
+            for c in node.children(&mut cur) {
+                if c.kind() == "decorator" {
+                    decs.push(c);
+                }
+            }
+            if let Some(parent) = node.parent().filter(|p| p.kind() == "export_statement") {
+                let mut pcur = parent.walk();
+                for c in parent.children(&mut pcur) {
+                    if c.kind() == "decorator" {
+                        decs.push(c);
+                    }
+                }
+            }
+            let ctrl_prefix = decs
+                .into_iter()
+                .find_map(|d| ts_decorator_call(d, src).filter(|(n, _)| *n == "Controller").map(|(_, a)| a));
+            if let Some(prefix_opt) = ctrl_prefix
+                && let Some(class_name) = node.child_by_field_name("name").and_then(|n| node_text(n, src))
+                && let Some(body) = node.child_by_field_name("body")
+            {
+                let base_segs = prefix_opt.as_deref().map(route_segments).unwrap_or_default();
+                let mut bcur = body.walk();
+                let mut pending: Vec<Node> = Vec::new();
+                for member in body.named_children(&mut bcur) {
+                    if member.kind() == "decorator" {
+                        pending.push(member);
+                        continue;
+                    }
+                    if member.kind() == "method_definition" {
+                        let mut mcur = member.walk();
+                        for child in member.children(&mut mcur) {
+                            if child.kind() == "decorator" {
+                                pending.push(child);
+                            }
+                        }
+                        if let Some(mname) = member.child_by_field_name("name").and_then(|n| node_text(n, src)) {
+                            for dec in pending.drain(..) {
+                                if let Some((dname, path_opt)) = ts_decorator_call(dec, src)
+                                    && matches!(dname, "Get" | "Post" | "Put" | "Patch" | "Delete" | "All")
+                                {
+                                    let mut segs = base_segs.clone();
+                                    if let Some(p) = path_opt {
+                                        segs.extend(route_segments(&p));
+                                    }
+                                    if !segs.is_empty() {
+                                        out.push(Route {
+                                            segments: segs,
+                                            view: format!("{class_name}.{mname}"),
+                                        });
+                                    }
+                                }
+                            }
+                        } else {
+                            pending.clear();
+                        }
+                    } else {
+                        pending.clear();
+                    }
+                }
+            }
+            continue;
+        }
+        let mut cur = node.walk();
+        stack.extend(node.children(&mut cur).filter(|c| c.is_named()));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1281,5 +1566,56 @@ mod tests {
         }
         assert_eq!(route_segments("^documents/(?P<pk>[^/.]+)/notes/$"), vec!["documents", "notes"]);
         assert!(route_segments("/1/x/").is_empty());
+    }
+
+    #[test]
+    fn ts_backend_routes_and_client_exclusion() {
+        let express = parse(
+            "import express from 'express';\n\
+             const app = express();\n\
+             app.use('/api/v1', usersRouter);\n\
+             app.get('/api/health', healthCheck);\n\
+             app.post('/api/items/:id', (req, res) => res.json({}));\n",
+            Language::Ts,
+        );
+        assert_eq!(
+            express.router_mounts,
+            vec![RouterMount { segments: vec!["api".into(), "v1".into()], target: "usersRouter".into() }]
+        );
+        assert!(express.routes.contains(&Route { segments: vec!["api".into(), "health".into()], view: "healthCheck".into() }));
+        assert!(express.routes.contains(&Route { segments: vec!["api".into(), "items".into()], view: "POST /api/items".into() }));
+        assert!(express.url_segments.is_empty(), "route declaration paths must not leak into caller url_segments: {:?}", express.url_segments);
+
+        let hono = parse(
+            "import { Hono } from 'hono';\n\
+             const api = new Hono().basePath('/api/v2');\n\
+             api.get('/orders', listOrders);\n",
+            Language::Ts,
+        );
+        assert!(hono.routes.contains(&Route { segments: vec!["api".into(), "v2".into(), "orders".into()], view: "listOrders".into() }));
+
+        let nest = parse(
+            "import { Controller, Get, Post } from '@nestjs/common';\n\
+             @Controller('api/billing')\n\
+             export class BillingController {\n\
+               @Get('invoices/:id')\n\
+               getInvoice() { return null; }\n\
+               @Post('charge')\n\
+               charge() { return null; }\n\
+             }\n",
+            Language::Ts,
+        );
+        assert!(nest.routes.contains(&Route { segments: vec!["api".into(), "billing".into(), "invoices".into()], view: "BillingController.getInvoice".into() }));
+        assert!(nest.routes.contains(&Route { segments: vec!["api".into(), "billing".into(), "charge".into()], view: "BillingController.charge".into() }));
+
+        // Frontend HTTP clients must never be misclassified as backend route declarations.
+        for client_src in [
+            "import axios from 'axios';\nexport const load = () => axios.get('/api/users', { headers: {} });\n",
+            "export const save = (body: any) => api.post('/api/users', body);\n",
+            "export class Svc { ask() { return this.http.post('/api/chat', {}); } }\n",
+        ] {
+            let out = parse(client_src, Language::Ts);
+            assert!(out.routes.is_empty(), "client call misclassified as route: {:?} for {client_src}", out.routes);
+        }
     }
 }

@@ -723,6 +723,18 @@ fn lookup_buf(index: &FileIndex<'_>, buf: &mut String) -> Option<FileId> {
 }
 
 pub fn stitch_route_includes(inv: &Inventory, parsed: &mut [FileParse], package_dirs: &[String]) {
+    stitch_route_includes_with_edges(inv, parsed, package_dirs, &[]);
+}
+
+pub fn stitch_route_includes_with_edges(
+    inv: &Inventory,
+    parsed: &mut [FileParse],
+    package_dirs: &[String],
+    import_edges: &[(FileId, FileId)],
+) {
+    // 0. Next.js file-system routes (`app/api/**/route.{ts,js}` and `pages/api/**`).
+    add_nextjs_file_routes(inv, parsed);
+
     if !parsed.iter().any(|p| !p.includes.is_empty() || !p.router_mounts.is_empty()) {
         return;
     }
@@ -753,7 +765,7 @@ pub fn stitch_route_includes(inv: &Inventory, parsed: &mut [FileParse], package_
         }
     }
 
-    // 2. FastAPI `include_router` / Flask `register_blueprint` prefix mounts.
+    // 2. FastAPI `include_router` / Flask `register_blueprint` prefix mounts (Python).
     let mut additions: Vec<(usize, Route)> = Vec::new();
     for i in 0..parsed.len() {
         if !inv.get(parsed[i].file).language.is_python() || parsed[i].router_mounts.is_empty() {
@@ -774,11 +786,149 @@ pub fn stitch_route_includes(inv: &Inventory, parsed: &mut [FileParse], package_
             }
         }
     }
+
+    // 3. Express `app.use('/prefix', router)` / Hono `app.route('/prefix', router)` mounts (JS/TS).
+    if !import_edges.is_empty() && parsed.iter().any(|p| !inv.get(p.file).language.is_python() && !p.router_mounts.is_empty()) {
+        let mut out_imports: HashMap<FileId, Vec<FileId>> = HashMap::new();
+        for &(from, to) in import_edges {
+            if from != to {
+                out_imports.entry(from).or_default().push(to);
+            }
+        }
+        for _ in 0..4 {
+            let mut ts_added = false;
+            let mut round_adds: Vec<(usize, Route)> = Vec::new();
+            for p in parsed.iter() {
+                if inv.get(p.file).language.is_python() || p.router_mounts.is_empty() {
+                    continue;
+                }
+                let Some(targets) = out_imports.get(&p.file) else { continue };
+                for mount in &p.router_mounts {
+                    let Some(j) = resolve_ts_mounted_router(inv, parsed, targets, &by_file, &mount.target) else {
+                        continue;
+                    };
+                    for route in &parsed[j].routes {
+                        if route.segments.starts_with(&mount.segments) {
+                            continue;
+                        }
+                        let mut segments = mount.segments.clone();
+                        segments.extend(route.segments.iter().cloned());
+                        let view = if route.view.contains(" /") {
+                            let verb = route.view.split(' ').next().unwrap_or("GET");
+                            format!("{verb} /{}", segments.join("/"))
+                        } else {
+                            route.view.clone()
+                        };
+                        round_adds.push((j, Route { segments, view }));
+                    }
+                }
+            }
+            for (j, route) in round_adds {
+                if !parsed[j].routes.contains(&route) {
+                    parsed[j].routes.push(route);
+                    ts_added = true;
+                }
+            }
+            if !ts_added {
+                break;
+            }
+        }
+    }
+
     for (j, route) in additions {
         if !parsed[j].routes.contains(&route) {
             parsed[j].routes.push(route);
         }
     }
+}
+
+fn resolve_ts_mounted_router(
+    inv: &Inventory,
+    parsed: &[FileParse],
+    imported: &[FileId],
+    by_file: &HashMap<FileId, usize>,
+    target: &str,
+) -> Option<usize> {
+    let low = target.to_ascii_lowercase();
+    let trimmed = low
+        .strip_suffix("router")
+        .or_else(|| low.strip_suffix("routes"))
+        .unwrap_or(&low);
+    let mut candidates = Vec::new();
+    for &to in imported {
+        let Some(&j) = by_file.get(&to) else { continue };
+        if inv.get(to).language.is_python() || parsed[j].routes.is_empty() {
+            continue;
+        }
+        let stem = inv.get(to).stem().to_ascii_lowercase();
+        let sym_match = parsed[j].symbols.iter().any(|s| s.name == target);
+        if sym_match || stem == low || (!trimmed.is_empty() && stem == trimmed) {
+            return Some(j);
+        }
+        candidates.push(j);
+    }
+    (candidates.len() == 1).then(|| candidates[0])
+}
+
+fn add_nextjs_file_routes(inv: &Inventory, parsed: &mut [FileParse]) {
+    const NEXT_VERBS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+    for p in parsed.iter_mut() {
+        let f = inv.get(p.file);
+        if f.language.is_python() || f.class != crate::types::FileClass::Source {
+            continue;
+        }
+        let Some(segs) = nextjs_api_route_segments(&f.rel, p, NEXT_VERBS) else {
+            continue;
+        };
+        let route = Route {
+            view: segs.join("/"),
+            segments: segs,
+        };
+        if !p.routes.contains(&route) {
+            p.routes.push(route);
+        }
+    }
+}
+
+fn nextjs_api_route_segments(rel: &str, p: &FileParse, verbs: &[&str]) -> Option<Vec<String>> {
+    let norm = rel.replace('\\', "/");
+    // App Router: `app/api/.../route.{ts,tsx,js,jsx}` or `.../app/api/.../route.{ts,tsx,js,jsx}`
+    let app_tail = norm
+        .strip_prefix("app/")
+        .or_else(|| norm.split_once("/app/").map(|(_, t)| t));
+    if let Some(tail) = app_tail
+        && let Some((dir, file)) = tail.rsplit_once('/')
+        && matches!(file, "route.ts" | "route.tsx" | "route.js" | "route.jsx")
+        && p.symbols.iter().any(|s| s.exported && verbs.contains(&s.name.as_str()))
+    {
+        let segs: Vec<String> = dir
+            .split('/')
+            .filter(|s| !s.is_empty() && !(s.starts_with('(') && s.ends_with(')')) && !(s.starts_with('[') && s.ends_with(']')))
+            .map(str::to_string)
+            .collect();
+        if !segs.is_empty() {
+            return Some(segs);
+        }
+    }
+    // Pages API: `pages/api/**/*.{ts,tsx,js,jsx}` or `.../pages/api/...`
+    let pages_tail = norm
+        .strip_prefix("pages/api/")
+        .or_else(|| norm.split_once("/pages/api/").map(|(_, t)| t));
+    if let Some(tail) = pages_tail {
+        let without_ext = tail.rsplit_once('.').map_or(tail, |(b, _)| b);
+        let without_index = without_ext.strip_suffix("/index").unwrap_or(without_ext);
+        let mut segs = vec!["api".to_string()];
+        segs.extend(
+            without_index
+                .split('/')
+                .filter(|s| !s.is_empty() && *s != "index" && !(s.starts_with('[') && s.ends_with(']')))
+                .map(str::to_string),
+        );
+        if segs.len() >= 2 {
+            return Some(segs);
+        }
+    }
+    None
 }
 
 struct IncludeCtx<'a> {

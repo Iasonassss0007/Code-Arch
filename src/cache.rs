@@ -48,7 +48,9 @@ use std::path::Path;
 /// treat a changed tsconfig as fresh.
 /// v12: `FileParse` gains FastAPI/Flask router prefix/include evidence and
 /// `Store` gains `unreadable` file stats plus the fast `manifest.json` sidecar.
-pub const FORMAT: u32 = 12;
+/// v13: `FileParse` gains JS/TS backend route declarations and router mounts
+/// (Express, Hono, Fastify, NestJS) plus Next.js file-system routes.
+pub const FORMAT: u32 = 13;
 
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StoredFile {

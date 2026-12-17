@@ -92,7 +92,7 @@ pub fn route_join(inv: &Inventory, parsed: &[FileParse]) -> Vec<RouteLink> {
 pub fn route_join_with_imports(inv: &Inventory, parsed: &[FileParse], import_edges: &[(FileId, FileId)]) -> Vec<RouteLink> {
     let routes: Vec<(FileId, &Route)> = parsed
         .iter()
-        .filter(|p| inv.get(p.file).language.is_python())
+        .filter(|p| inv.get(p.file).class != FileClass::Test)
         .flat_map(|p| p.routes.iter().map(move |r| (p.file, r)))
         .filter(|(_, r)| !r.segments.is_empty())
         .collect();
@@ -107,13 +107,20 @@ pub fn route_join_with_imports(inv: &Inventory, parsed: &[FileParse], import_edg
     }
     let mount: HashSet<&str> = first.into_iter().filter(|&(_, n)| n > 1 && n * 2 > nested).map(|(s, _)| s).collect();
 
-    let mut defs: HashMap<&str, Vec<FileId>> = HashMap::new();
-    for p in parsed.iter().filter(|p| inv.get(p.file).language.is_python()) {
-        for s in p.symbols.iter().filter(|s| matches!(s.kind, SymbolKind::Class | SymbolKind::Function)) {
-            defs.entry(s.name.as_str()).or_default().push(p.file);
+    let mut py_defs: HashMap<&str, Vec<FileId>> = HashMap::new();
+    let mut ts_defs: HashMap<&str, Vec<FileId>> = HashMap::new();
+    for p in parsed {
+        let is_py = inv.get(p.file).language.is_python();
+        let map = if is_py { &mut py_defs } else { &mut ts_defs };
+        for s in p.symbols.iter().filter(|s| matches!(s.kind, SymbolKind::Class | SymbolKind::Function | SymbolKind::Const)) {
+            if is_py && s.kind == SymbolKind::Const {
+                continue;
+            }
+            map.entry(s.name.as_str()).or_default().push(p.file);
         }
     }
-    defs.values_mut().for_each(|v| { v.sort_unstable(); v.dedup(); });
+    py_defs.values_mut().for_each(|v| { v.sort_unstable(); v.dedup(); });
+    ts_defs.values_mut().for_each(|v| { v.sort_unstable(); v.dedup(); });
 
     let ts: Vec<&FileParse> = parsed
         .iter()
@@ -180,14 +187,25 @@ pub fn route_join_with_imports(inv: &Inventory, parsed: &[FileParse], import_edg
             continue;
         }
         let key: Vec<&str> = key_owned.iter().map(String::as_str).collect();
-        let view_file = match defs.get(r.view.as_str()).map(Vec::as_slice) {
-            Some([only]) => *only,
-            Some(many) if many.contains(&route_file) => route_file,
-            _ => continue,
+        let view_file = if inv.get(route_file).language.is_python() {
+            match py_defs.get(r.view.as_str()).map(Vec::as_slice) {
+                Some([only]) => *only,
+                Some(many) if many.contains(&route_file) => route_file,
+                _ => continue,
+            }
+        } else {
+            match ts_defs.get(r.view.as_str()).map(Vec::as_slice) {
+                Some([only]) => *only,
+                Some(many) if many.contains(&route_file) => route_file,
+                _ => route_file,
+            }
         };
         let entry = links.entry((r.view.clone(), view_file)).or_default();
         entry.0.push(key.join("/"));
         for caller in &callers {
+            if caller.file == route_file || caller.file == view_file {
+                continue;
+            }
             if key.iter().all(|k| caller.segs.contains(k)) && !shadowed(&key, &caller.seqs, &all_keys) {
                 entry.1.push(caller.file);
             }

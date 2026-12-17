@@ -251,7 +251,7 @@ impl Server {
             Err(_) if dir.join("imports.md").exists() && !dir.join("routes.md").exists() => {
                 return tool_error(
                     id,
-                    &format!("no Python route declarations (Django, Flask, or FastAPI) with frontend callers were found under {}", repo.display()),
+                    &format!("no backend route declarations (Django, Flask, FastAPI, Express, Hono, Fastify, Next.js, or NestJS) with frontend callers were found under {}", repo.display()),
                 );
             }
             Err(e) => return tool_error(id, &missing_index_error(&e, &fresh)),
@@ -379,7 +379,7 @@ fn tools_list() -> serde_json::Value {
             },
             {
                 "name": "route_callers",
-                "description": "Returns frontend TypeScript/JavaScript files whose request URLs match a Python backend route (Django, Flask, or FastAPI), along with each caller's direct importers.",
+                "description": "Returns frontend TypeScript/JavaScript files whose request URLs match a backend route (Django, Flask, FastAPI, Express, Hono, Fastify, Next.js, or NestJS), along with each caller's direct importers.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

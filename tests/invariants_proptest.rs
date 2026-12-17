@@ -295,14 +295,14 @@ proptest! {
 
         // Undirected adjacency invariants.
         let mut adj_map: HashMap<(usize, usize), f64> = HashMap::new();
-        for i in 0..n {
-            for &(j, w) in &g.adj[i] {
+        for (i, row) in g.adj.iter().enumerate() {
+            for &(j, w) in row {
                 prop_assert!(j < n && i != j);
                 prop_assert!(w.is_finite() && w > 0.0, "bad weight {w} on ({i}, {j})");
                 adj_map.insert((i, j), w);
             }
-            for win in g.adj[i].windows(2) {
-                prop_assert!(win[0].0 < win[1].0, "adj[{i}] not strictly sorted: {:?}", g.adj[i]);
+            for win in row.windows(2) {
+                prop_assert!(win[0].0 < win[1].0, "adj[{i}] not strictly sorted: {row:?}");
             }
         }
         for (&(i, j), &w) in &adj_map {
@@ -868,6 +868,8 @@ fn arb_ts_adversarial_line() -> impl Strategy<Value = String> {
         Just("import from './missing';".to_string()),
         Just("export function () { return 1; }".to_string()),
         Just("export const call = foo('/api/v1/a', '/api/v1/b');".to_string()),
+        Just("app.post('/api/users', (req, res) => res.json({}));".to_string()),
+        Just("app.use('/api/v1', usersRouter);".to_string()),
         Just("export const badStr = \"unterminated".to_string()),
     ]
 }

@@ -200,7 +200,7 @@ pub fn run(opts: &Options) -> Result<RunReport> {
     timer.done("parse");
     let res = resolve::resolve_all(&inv, &parsed, &profile.mappings, &profile.package_dirs);
     timer.done("resolve");
-    resolve::stitch_route_includes(&inv, &mut parsed, &profile.package_dirs);
+    resolve::stitch_route_includes_with_edges(&inv, &mut parsed, &profile.package_dirs, &res.edges);
 
     let contracts = contract::join(&inv, &parsed);
     let semantic_contracts = contract::semantic_join(&inv, &parsed);
