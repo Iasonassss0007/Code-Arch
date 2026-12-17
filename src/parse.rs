@@ -263,7 +263,8 @@ pub fn parse_one_treesitter(parsers: &mut Parsers, id: FileId, lang: Language, s
     } else {
         HashMap::new()
     };
-    visit(root, src, false, lang.is_python(), &py_router_prefixes, &mut out, 0, false);
+    let visit_ctx = VisitCtx { src, py: lang.is_python(), py_router_prefixes: &py_router_prefixes };
+    visit(root, &visit_ctx, false, false, 0, &mut out);
     sort_dedup(&mut out.urls);
     if lang.is_python() {
         if src.contains("path(") || src.contains("re_path(") || src.contains("url(") || src.contains("register(") {
@@ -780,17 +781,21 @@ fn view_name(node: Node, src: &str) -> Option<String> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct VisitCtx<'a> {
+    src: &'a str,
+    py: bool,
+    py_router_prefixes: &'a HashMap<String, Vec<String>>,
+}
+
 fn visit(
     node: Node,
-    src: &str,
+    ctx: &VisitCtx<'_>,
     in_export: bool,
-    py: bool,
-    py_router_prefixes: &HashMap<String, Vec<String>>,
-    out: &mut FileParse,
-    depth: usize,
     in_specifier: bool,
+    depth: usize,
+    out: &mut FileParse,
 ) {
+    let (src, py, py_router_prefixes) = (ctx.src, ctx.py, ctx.py_router_prefixes);
     if depth > MAX_DEPTH {
         out.partial = true;
         return;
@@ -879,7 +884,7 @@ fn visit(
             || subscript_index.is_some_and(|ix| ix.id() == child.id())
             || router_value.is_some_and(|v| v.id() == child.id())
             || in_type_literal;
-        visit(child, src, in_export || kind == EXPORT_NODE, py, py_router_prefixes, out, depth + 1, child_spec);
+        visit(child, ctx, in_export || kind == EXPORT_NODE, child_spec, depth + 1, out);
     }
 }
 

@@ -86,9 +86,8 @@ fn walk(
     let mut visited: HashSet<FileId> = HashSet::from([entry]);
     let mut leaves = 0usize;
 
-    loop {
-        let cur = *path.last().unwrap();
-        if path.len() - 1 >= MAX_DEPTH {
+    while let Some(&cur) = path.last() {
+        if path.len() > MAX_DEPTH {
             break;
         }
         let mut cands: Vec<FileId> = g.out_edges[cur]

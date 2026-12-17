@@ -119,10 +119,10 @@ pub fn collect_cached(
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
 
-    if let (Some(head), Some(stored)) = (&head, &git) {
-        if stored.head == *head {
-            return remap(stored, inv);
-        }
+    if let (Some(head), Some(stored)) = (&head, &git)
+        && stored.head == *head
+    {
+        return remap(stored, inv);
     }
 
     let cc = collect(root, inv);
@@ -161,7 +161,7 @@ fn remap(stored: &StoredGit, inv: &Inventory) -> CoChange {
             Some(((i.min(j), i.max(j)), *w))
         })
         .collect();
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    pairs.sort_by_key(|a| a.0);
     pairs.dedup_by(|a, b| a.0 == b.0);
     let mut churn = vec![0usize; inv.len()];
     for (rel, n) in &stored.churn {
@@ -275,7 +275,7 @@ pub fn build(commits: &[Commit], inv: &Inventory) -> CoChange {
         .filter(|(_, (_, n))| *n >= MIN_PAIR_COMMITS)
         .map(|(k, (w, _))| (k, w))
         .collect();
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    pairs.sort_by_key(|a| a.0);
     normalize(&mut pairs);
 
     CoChange {
@@ -293,7 +293,7 @@ fn normalize(pairs: &mut [((FileId, FileId), f64)]) {
         return;
     }
     let mut sorted: Vec<f64> = pairs.iter().map(|(_, w)| *w).collect();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    sorted.sort_by(f64::total_cmp);
     let idx = ((sorted.len() as f64 * 0.99).ceil() as usize).min(sorted.len()) - 1;
     let scale = sorted[idx];
     if scale <= 0.0 {
@@ -349,7 +349,7 @@ mod tests {
 
     #[test]
     fn parses_commits_and_their_paths() {
-        let log = "\01700000000\nsrc/a.ts\nsrc/b.ts\n\01699000000\nsrc/c.ts\n";
+        let log = "\x001700000000\nsrc/a.ts\nsrc/b.ts\n\x001699000000\nsrc/c.ts\n";
         let commits = parse_log(log);
         assert_eq!(commits.len(), 2);
         assert_eq!(commits[0].seconds, 1_700_000_000);
@@ -361,7 +361,7 @@ mod tests {
     fn skips_commits_that_touched_no_files_and_malformed_records() {
         // A merge-free log can still contain a commit with no name-only body,
         // and a truncated read can leave a record with no timestamp.
-        let commits = parse_log("\01700000000\n\0notanumber\nsrc/a.ts\n\01699000000\nsrc/b.ts\n");
+        let commits = parse_log("\x001700000000\n\x00notanumber\nsrc/a.ts\n\x001699000000\nsrc/b.ts\n");
         assert_eq!(commits.len(), 1);
         assert_eq!(commits[0].files, vec!["src/b.ts"]);
     }

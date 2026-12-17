@@ -77,6 +77,10 @@ pub fn collect_with_store(root: &Path, store: &mut crate::cache::Store) -> Resul
     Ok(inv)
 }
 
+pub const TS_CONFIG_FILES: &[&str] = &["tsconfig.json", "jsconfig.json"];
+pub const TRACKED_CONFIG_FILES: &[&str] = &["tsconfig.json", "jsconfig.json", "package.json", "pyproject.toml"];
+pub const WORKSPACE_ROOT_CONFIG: &str = "pnpm-workspace.yaml";
+
 fn record_config(
     abs: &Path,
     rel: &str,
@@ -90,7 +94,7 @@ fn record_config(
     }
     configs.insert(rel.to_string(), sig);
     let base = rel.rsplit('/').next().unwrap_or(rel);
-    if matches!(base, "tsconfig.json" | "jsconfig.json") {
+    if TS_CONFIG_FILES.contains(&base) {
         tsconfigs.push(abs.to_path_buf());
     } else if base == "package.json"
         && let Some(name) = package_name(abs)
@@ -258,11 +262,8 @@ fn mtime_ns(meta: &std::fs::Metadata) -> Option<u64> {
 }
 
 fn tracked_config(rel: &str) -> bool {
-    match rel.rsplit('/').next().unwrap_or(rel) {
-        "tsconfig.json" | "jsconfig.json" | "package.json" | "pyproject.toml" => true,
-        "pnpm-workspace.yaml" => !rel.contains('/'),
-        _ => false,
-    }
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    TRACKED_CONFIG_FILES.contains(&base) || (base == WORKSPACE_ROOT_CONFIG && !rel.contains('/'))
 }
 
 fn package_name(path: &Path) -> Option<String> {

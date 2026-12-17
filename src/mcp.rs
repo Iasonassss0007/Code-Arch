@@ -11,12 +11,16 @@ use std::rc::Rc;
 const SUPPORTED_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const LATEST_VERSION: &str = "2025-11-25";
 
-struct CachedImports {
-    sig: FileSig,
-    manifest_sig: Option<FileSig>,
+struct LoadedImports {
     reverse: Rc<ImportMap>,
     forward: Rc<ImportMap>,
     analyzed: Rc<BTreeSet<String>>,
+}
+
+struct CachedImports {
+    sig: FileSig,
+    manifest_sig: Option<FileSig>,
+    loaded: LoadedImports,
 }
 
 struct CachedRoutes {
@@ -148,8 +152,7 @@ impl Server {
         (repo, dir)
     }
 
-    #[allow(clippy::type_complexity)]
-    fn load_imports(&self, dir: &Path, repo: &Path) -> Result<(Rc<ImportMap>, Rc<ImportMap>, Rc<BTreeSet<String>>), String> {
+    fn load_imports(&self, dir: &Path, repo: &Path) -> Result<LoadedImports, String> {
         let sig = query::file_sig(&dir.join("imports.md")).ok_or_else(|| {
             format!("no .codearch/imports.md under {}; run codearch {} first", dir.display(), repo.display())
         })?;
@@ -158,7 +161,11 @@ impl Server {
             && hit.sig == sig
             && hit.manifest_sig == manifest_sig
         {
-            return Ok((Rc::clone(&hit.reverse), Rc::clone(&hit.forward), Rc::clone(&hit.analyzed)));
+            return Ok(LoadedImports {
+                reverse: Rc::clone(&hit.loaded.reverse),
+                forward: Rc::clone(&hit.loaded.forward),
+                analyzed: Rc::clone(&hit.loaded.analyzed),
+            });
         }
         let text = query::index_text(dir, "imports.md", &repo.display().to_string())?;
         let reverse = Rc::new(query::parse_imports(&text));
@@ -166,9 +173,17 @@ impl Server {
         let analyzed = Rc::new(query::analyzed_paths(dir));
         self.cache.borrow_mut().imports.insert(
             dir.to_path_buf(),
-            CachedImports { sig, manifest_sig, reverse: Rc::clone(&reverse), forward: Rc::clone(&forward), analyzed: Rc::clone(&analyzed) },
+            CachedImports {
+                sig,
+                manifest_sig,
+                loaded: LoadedImports {
+                    reverse: Rc::clone(&reverse),
+                    forward: Rc::clone(&forward),
+                    analyzed: Rc::clone(&analyzed),
+                },
+            },
         );
-        Ok((reverse, forward, analyzed))
+        Ok(LoadedImports { reverse, forward, analyzed })
     }
 
     fn load_routes(&self, dir: &Path, repo: &Path) -> Result<Rc<RouteMap>, String> {
@@ -193,9 +208,10 @@ impl Server {
         let depth = if name == "importers" {
             match args.get("depth") {
                 None | Some(serde_json::Value::Null) => None,
-                Some(serde_json::Value::Number(n)) if n.as_u64().is_some_and(|d| d >= 1) => {
-                    Some(n.as_u64().unwrap() as usize)
-                }
+                Some(serde_json::Value::Number(n)) => match n.as_u64().filter(|&d| d >= 1) {
+                    Some(d) => Some(d as usize),
+                    None => return tool_error(id, "importers 'depth' must be a positive integer (>= 1)"),
+                },
                 _ => return tool_error(id, "importers 'depth' must be a positive integer (>= 1)"),
             }
         } else {
@@ -207,14 +223,14 @@ impl Server {
             Err(e) => return tool_error(id, &e),
         };
         let fresh = freshness::resolve(&repo, &dir, self.refresh);
-        let (index, forward, analyzed) = match self.load_imports(&dir, &repo) {
+        let loaded = match self.load_imports(&dir, &repo) {
             Ok(loaded) => loaded,
             Err(e) => return tool_error(id, &missing_index_error(&e, &fresh)),
         };
         let outcome = if name == "deps" {
-            query::answer_deps(&index, Some(&forward), &analyzed, &target, fresh)
+            query::answer_deps(&loaded.reverse, Some(&loaded.forward), &loaded.analyzed, &target, fresh)
         } else {
-            query::answer_importers(&index, &analyzed, &target, depth, fresh)
+            query::answer_importers(&loaded.reverse, &loaded.analyzed, &target, depth, fresh)
         };
         reply_outcome(id, outcome)
     }
@@ -239,7 +255,7 @@ impl Server {
             }
             Err(e) => return tool_error(id, &missing_index_error(&e, &fresh)),
         };
-        let imports = self.load_imports(&dir, &repo).ok().map(|(rev, _, _)| rev);
+        let imports = self.load_imports(&dir, &repo).ok().map(|l| l.reverse);
         reply_outcome(id, query::answer_callers(&routes, imports.as_deref(), target, fresh))
     }
 }
@@ -303,7 +319,11 @@ fn tools_list() -> serde_json::Value {
                         "view": {"type": "string", "description": "Backend view or handler name."},
                         "path": {"type": "string", "description": "Route path to look up instead of a view name."},
                         "repo": repo_prop
-                    }
+                    },
+                    "oneOf": [
+                        {"required": ["view"]},
+                        {"required": ["path"]}
+                    ]
                 }
             }
         ]
@@ -384,14 +404,18 @@ fn infer_repo_for_file(file_hint: &str, default_repo: &Path, pinned: bool) -> Op
 }
 
 pub fn find_repo_root(start: &Path) -> Option<PathBuf> {
-    const MANIFESTS: &[&str] = &["pnpm-workspace.yaml", "package.json", "tsconfig.json", "jsconfig.json", "pyproject.toml", "manage.py"];
+    let is_manifest = |dir: &Path| {
+        inventory::TRACKED_CONFIG_FILES.iter().any(|m| dir.join(m).exists())
+            || dir.join(inventory::WORKSPACE_ROOT_CONFIG).exists()
+            || dir.join("manage.py").exists()
+    };
     let mut outermost = None;
     let mut cur = Some(start);
     while let Some(dir) = cur {
         if dir.join(".git").exists() || dir.join(".codearch").is_dir() {
             return Some(dir.to_path_buf());
         }
-        if MANIFESTS.iter().any(|m| dir.join(m).exists()) {
+        if is_manifest(dir) {
             outermost = Some(dir.to_path_buf());
         }
         cur = dir.parent();
@@ -478,8 +502,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         let state = tmp.join("state");
         std::fs::create_dir_all(&state).unwrap();
-        std::fs::write(state.join("imports.md"), "# Reverse Import Index — t\n\nsrc/a.ts ← src/b.ts, src/c.ts\nsrc/b.ts ← src/c.ts\nsrc/c.ts ← src/d.ts\n").unwrap();
-        std::fs::write(state.join("routes.md"), "# Route callers\n\n## `TagViewSet` — `src/views.py`\n\nRoutes: `tags`\n\n- `ui/tag.service.ts`\n").unwrap();
+        std::fs::write(state.join("imports.md"), "# Imports — t (4 edges, 3 files, 100% res, 0 unres)\nsrc/a.ts ← src/b.ts, src/c.ts\nsrc/b.ts ← src/c.ts\nsrc/c.ts ← src/d.ts\n").unwrap();
+        std::fs::write(state.join("routes.md"), "# Routes\nTagViewSet @ src/views.py [tags] ← ui/tag.service.ts\n").unwrap();
         (Server::new(tmp.join("repo"), Some(state)), tmp)
     }
 
@@ -506,6 +530,10 @@ mod tests {
         assert_eq!(replies.len(), 8);
         assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            replies[1]["result"]["tools"][2]["inputSchema"]["oneOf"],
+            serde_json::json!([{"required": ["view"]}, {"required": ["path"]}])
+        );
         let mut hit: serde_json::Value = serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(hit.as_object_mut().unwrap().remove("freshness").unwrap()["state"], "unknown");
         assert_eq!(hit, serde_json::json!({"target": "src/a.ts", "importers": [{"path": "src/b.ts", "depth": 1}, {"path": "src/c.ts", "depth": 1}, {"path": "src/d.ts", "depth": 2}]}));

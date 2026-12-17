@@ -208,7 +208,7 @@ fn workspace_package(raw: &serde_json::Value, dir: &str) -> Option<WorkspacePack
 
 fn read_tsconfig(root: &Path, prefix: &str, local: &HashMap<String, String>, p: &mut Profile) {
     let dir = root.join(prefix);
-    for candidate in ["tsconfig.json", "jsconfig.json"] {
+    for candidate in crate::inventory::TS_CONFIG_FILES {
         let path = dir.join(candidate);
         if !path.exists() {
             continue;
@@ -500,7 +500,7 @@ fn join_rel(dir: &str, name: &str) -> String {
 }
 
 fn nested_ts_apps(root: &Path, manifests: &[String], packages: &[String]) -> Vec<String> {
-    let has_ts_cfg = |rel: &str| ["tsconfig.json", "jsconfig.json"].iter().any(|f| root.join(rel).join(f).is_file());
+    let has_ts_cfg = |rel: &str| crate::inventory::TS_CONFIG_FILES.iter().any(|f| root.join(rel).join(f).is_file());
     let mut out: Vec<String> = child_dirs(root, "")
         .into_iter()
         .filter(|n| !packages.contains(n) && has_ts_cfg(n))
@@ -520,7 +520,7 @@ fn nested_ts_apps(root: &Path, manifests: &[String], packages: &[String]) -> Vec
 }
 
 fn read_pnpm_workspaces(root: &Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(root.join("pnpm-workspace.yaml")) else { return Vec::new() };
+    let Ok(text) = std::fs::read_to_string(root.join(crate::inventory::WORKSPACE_ROOT_CONFIG)) else { return Vec::new() };
     let (mut out, mut in_section) = (Vec::new(), false);
     for line in text.lines() {
         let trimmed = line.trim();
@@ -539,7 +539,7 @@ fn read_pnpm_workspaces(root: &Path) -> Vec<String> {
 }
 
 fn has_manifest(dir: &Path) -> bool {
-    ["package.json", "pyproject.toml", "tsconfig.json", "jsconfig.json"].iter().any(|f| dir.join(f).is_file())
+    crate::inventory::TRACKED_CONFIG_FILES.iter().any(|f| dir.join(f).is_file())
         || std::fs::read_dir(dir).is_ok_and(|entries| {
             entries.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("requirements") && n.ends_with(".txt")))
         })

@@ -173,42 +173,49 @@ pub fn directory_partition(inv: &Inventory) -> Partition {
     Partition { count: keys.len().max(1), membership }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct MoveCtx<'a> {
+    g: &'a WGraph,
+    tot: &'a [f64],
+    gamma: f64,
+    two_m: f64,
+}
+
+struct MoveScratch {
+    wbuf: Vec<f64>,
+    touched: Vec<usize>,
+}
+
 fn best_move(
-    g: &WGraph,
+    ctx: &MoveCtx<'_>,
     i: usize,
     cur: usize,
     comm: &[usize],
     parent_filter: Option<(&[usize], usize)>,
-    tot: &[f64],
-    gamma: f64,
-    two_m: f64,
-    wbuf: &mut [f64],
-    touched: &mut Vec<usize>,
+    scratch: &mut MoveScratch,
 ) -> usize {
-    let ki = g.degree(i);
-    touched.clear();
-    touched.push(cur);
-    for &(j, w) in &g.adj[i] {
+    let ki = ctx.g.degree(i);
+    scratch.touched.clear();
+    scratch.touched.push(cur);
+    for &(j, w) in &ctx.g.adj[i] {
         if j == i || parent_filter.is_some_and(|(p, par)| p[j] != par) {
             continue;
         }
         let cj = comm[j];
-        if wbuf[cj] == 0.0 && cj != cur {
-            touched.push(cj);
+        if scratch.wbuf[cj] == 0.0 && cj != cur {
+            scratch.touched.push(cj);
         }
-        wbuf[cj] += w;
+        scratch.wbuf[cj] += w;
     }
-    let (mut best, mut best_gain) = (cur, wbuf[cur] - gamma * ki * tot[cur] / two_m);
-    for &c in touched.iter() {
-        let gain = wbuf[c] - gamma * ki * tot[c] / two_m;
+    let (mut best, mut best_gain) = (cur, scratch.wbuf[cur] - ctx.gamma * ki * ctx.tot[cur] / ctx.two_m);
+    for &c in &scratch.touched {
+        let gain = scratch.wbuf[c] - ctx.gamma * ki * ctx.tot[c] / ctx.two_m;
         if gain > best_gain + 1e-12 {
             best_gain = gain;
             best = c;
         }
     }
-    for &c in touched.iter() {
-        wbuf[c] = 0.0;
+    for &c in &scratch.touched {
+        scratch.wbuf[c] = 0.0;
     }
     best
 }
@@ -221,12 +228,14 @@ fn local_move(g: &WGraph, comm: &mut [usize], gamma: f64, rng: &mut Rng) -> bool
     let mut order: Vec<usize> = (0..g.n).collect();
     rng.shuffle(&mut order);
     let (mut queue, mut queued) = (VecDeque::from(order), vec![true; g.n]);
-    let (mut wbuf, mut touched, mut improved) = (vec![0.0f64; g.n], Vec::new(), false);
+    let mut scratch = MoveScratch { wbuf: vec![0.0f64; g.n], touched: Vec::new() };
+    let mut improved = false;
     while let Some(i) = queue.pop_front() {
         queued[i] = false;
         let (ci, ki) = (comm[i], g.degree(i));
         tot[ci] -= ki;
-        let best = best_move(g, i, ci, comm, None, &tot, gamma, two_m, &mut wbuf, &mut touched);
+        let ctx = MoveCtx { g, tot: &tot, gamma, two_m };
+        let best = best_move(&ctx, i, ci, comm, None, &mut scratch);
         tot[best] += ki;
         if best != ci {
             comm[i] = best;
@@ -250,11 +259,12 @@ fn refine_partition(g: &WGraph, comm: &[usize], gamma: f64, rng: &mut Rng) -> Ve
     for i in 0..g.n { tot[refined[i]] += g.degree(i); }
     let mut order: Vec<usize> = (0..g.n).collect();
     rng.shuffle(&mut order);
-    let (mut wbuf, mut touched) = (vec![0.0f64; g.n], Vec::new());
+    let mut scratch = MoveScratch { wbuf: vec![0.0f64; g.n], touched: Vec::new() };
     for &i in &order {
         let (cur, ki) = (refined[i], g.degree(i));
         tot[cur] -= ki;
-        let best = best_move(g, i, cur, &refined, Some((comm, comm[i])), &tot, gamma, two_m, &mut wbuf, &mut touched);
+        let ctx = MoveCtx { g, tot: &tot, gamma, two_m };
+        let best = best_move(&ctx, i, cur, &refined, Some((comm, comm[i])), &mut scratch);
         tot[best] += ki;
         refined[i] = best;
     }

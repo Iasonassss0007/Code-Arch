@@ -407,7 +407,13 @@ fn paths_hit(paths: &[(String, Vec<String>)], spec: &str, index: &FileIndex<'_>,
         }
         return None;
     }
-    let mut matches: Vec<((u8, usize, usize), usize, &str, &[String])> = paths
+    struct AliasMatch<'a> {
+        spec_key: (u8, usize, usize),
+        idx: usize,
+        tail: &'a str,
+        targets: &'a [String],
+    }
+    let mut matches: Vec<AliasMatch<'_>> = paths
         .iter()
         .enumerate()
         .filter(|(_, (pat, _))| !skip.contains(&pat.as_str()))
@@ -417,13 +423,13 @@ fn paths_hit(paths: &[(String, Vec<String>)], spec: &str, index: &FileIndex<'_>,
                 None => (1, pat.len(), 0),
                 Some((pre, suf)) => (0, pre.len(), suf.len()),
             };
-            Some((spec_key, idx, tail, targets.as_slice()))
+            Some(AliasMatch { spec_key, idx, tail, targets: targets.as_slice() })
         })
         .collect();
-    matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    for (_, _, tail, targets) in matches {
-        for t in targets {
-            fill_star(buf, t, tail);
+    matches.sort_by(|a, b| b.spec_key.cmp(&a.spec_key).then_with(|| a.idx.cmp(&b.idx)));
+    for m in matches {
+        for t in m.targets {
+            fill_star(buf, t, m.tail);
             if let Some(id) = lookup_buf(index, buf) {
                 return Some(id);
             }
@@ -728,15 +734,19 @@ pub fn stitch_route_includes(inv: &Inventory, parsed: &mut [FileParse], package_
     // 1. Multi-hop Django `include('pkg.urls')` stitching (cycle-safe DFS up to 8 hops).
     if parsed.iter().any(|p| !p.includes.is_empty()) {
         let base_routes: Vec<Vec<Route>> = parsed.iter().map(|p| p.routes.clone()).collect();
+        let ctx = IncludeCtx { inv, base_routes: &base_routes, parsed, roots: &roots, index: &index, by_file: &by_file };
         let mut stitched: Vec<Vec<Route>> = vec![Vec::new(); parsed.len()];
-        for i in 0..parsed.len() {
+        for (i, out_routes) in stitched.iter_mut().enumerate() {
             if !inv.get(parsed[i].file).language.is_python() || parsed[i].includes.is_empty() {
                 continue;
             }
-            let mut existing: HashSet<(Vec<String>, String)> =
-                parsed[i].routes.iter().map(|r| (r.segments.clone(), r.view.clone())).collect();
-            let mut visited = vec![i];
-            collect_included_routes(i, 0, &[], &mut visited, inv, &base_routes, parsed, &roots, &index, &by_file, &mut existing, &mut stitched[i], &mut buf);
+            let mut state = IncludeState {
+                visited: vec![i],
+                existing: parsed[i].routes.iter().map(|r| (r.segments.clone(), r.view.clone())).collect(),
+                out: out_routes,
+                buf: &mut buf,
+            };
+            collect_included_routes(i, 0, &[], &ctx, &mut state);
         }
         for (i, routes) in stitched.into_iter().enumerate() {
             parsed[i].routes.extend(routes);
@@ -771,44 +781,51 @@ pub fn stitch_route_includes(inv: &Inventory, parsed: &mut [FileParse], package_
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct IncludeCtx<'a> {
+    inv: &'a Inventory,
+    base_routes: &'a [Vec<Route>],
+    parsed: &'a [FileParse],
+    roots: &'a [String],
+    index: &'a FileIndex<'a>,
+    by_file: &'a HashMap<FileId, usize>,
+}
+
+struct IncludeState<'a> {
+    visited: Vec<usize>,
+    existing: HashSet<(Vec<String>, String)>,
+    out: &'a mut Vec<Route>,
+    buf: &'a mut String,
+}
+
 fn collect_included_routes(
     cur: usize,
     depth: usize,
     prefix: &[String],
-    visited: &mut Vec<usize>,
-    inv: &Inventory,
-    base_routes: &[Vec<Route>],
-    parsed: &[FileParse],
-    roots: &[String],
-    index: &FileIndex<'_>,
-    by_file: &HashMap<FileId, usize>,
-    existing: &mut HashSet<(Vec<String>, String)>,
-    out: &mut Vec<Route>,
-    buf: &mut String,
+    ctx: &IncludeCtx<'_>,
+    state: &mut IncludeState<'_>,
 ) {
     if depth >= 8 {
         return;
     }
-    for inc in &parsed[cur].includes {
-        let Some(&j) = resolve_dotted(&inc.module, roots, index, buf).and_then(|to| by_file.get(&to)) else {
+    for inc in &ctx.parsed[cur].includes {
+        let Some(&j) = resolve_dotted(&inc.module, ctx.roots, ctx.index, state.buf).and_then(|to| ctx.by_file.get(&to)) else {
             continue;
         };
-        if visited.contains(&j) || !inv.get(parsed[j].file).language.is_python() {
+        if state.visited.contains(&j) || !ctx.inv.get(ctx.parsed[j].file).language.is_python() {
             continue;
         }
         let mut next_prefix = prefix.to_vec();
         next_prefix.extend(inc.segments.iter().cloned());
-        for route in &base_routes[j] {
+        for route in &ctx.base_routes[j] {
             let mut segments = next_prefix.clone();
             segments.extend(route.segments.iter().cloned());
-            if existing.insert((segments.clone(), route.view.clone())) {
-                out.push(Route { segments, view: route.view.clone() });
+            if state.existing.insert((segments.clone(), route.view.clone())) {
+                state.out.push(Route { segments, view: route.view.clone() });
             }
         }
-        visited.push(j);
-        collect_included_routes(j, depth + 1, &next_prefix, visited, inv, base_routes, parsed, roots, index, by_file, existing, out, buf);
-        visited.pop();
+        state.visited.push(j);
+        collect_included_routes(j, depth + 1, &next_prefix, ctx, state);
+        state.visited.pop();
     }
 }
 

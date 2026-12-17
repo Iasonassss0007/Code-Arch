@@ -98,16 +98,18 @@ impl Labeler for DerivedLabeler {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn summarize(
-    inv: &Inventory,
-    parsed: &[FileParse],
-    res: &Resolution,
-    g: &CodeGraph,
-    part: &Partition,
-    scores: &[f64],
-    routes: &[RouteHint],
-) -> Vec<ClusterSummary> {
+pub struct SummarizeInput<'a> {
+    pub inv: &'a Inventory,
+    pub parsed: &'a [FileParse],
+    pub res: &'a Resolution,
+    pub g: &'a CodeGraph,
+    pub scores: &'a [f64],
+    pub routes: &'a [RouteHint],
+}
+
+pub fn summarize(input: &SummarizeInput<'_>, part: &Partition) -> Vec<ClusterSummary> {
+    let (inv, parsed, res, g, scores, routes) =
+        (input.inv, input.parsed, input.res, input.g, input.scores, input.routes);
     let members = part.members();
     let mut routes_by_file: HashMap<FileId, Vec<&str>> = HashMap::new();
     for r in routes {
@@ -175,10 +177,10 @@ pub fn summarize(
     }
 
     // Cluster-to-cluster edges, derived from resolved imports only.
-    for i in 0..out.len() {
+    for (i, cluster) in out.iter_mut().enumerate() {
         let mut deps: Vec<usize> = Vec::new();
         let mut rdeps: Vec<usize> = Vec::new();
-        for &f in &out[i].files {
+        for &f in &cluster.files {
             for &j in &g.out_edges[f] {
                 let c = part.membership[j];
                 if c != i && !deps.contains(&c) {
@@ -194,8 +196,8 @@ pub fn summarize(
         }
         deps.sort_unstable();
         rdeps.sort_unstable();
-        out[i].depends_on = deps;
-        out[i].depended_on_by = rdeps;
+        cluster.depends_on = deps;
+        cluster.depended_on_by = rdeps;
     }
 
     reorder_by_importance(out)

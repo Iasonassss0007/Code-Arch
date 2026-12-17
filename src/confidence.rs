@@ -100,9 +100,9 @@ pub fn file_stability(
     for k in 1..=STABILITY_SEEDS {
         let other = cluster::partition_targeting(g, max_domains, seed ^ (k as u64));
         let matched = match_clusters(reference, &other);
-        for i in 0..n {
+        for (i, slot) in stable.iter_mut().enumerate() {
             if matched.get(&reference.membership[i]) == Some(&other.membership[i]) {
-                stable[i] += 1;
+                *slot += 1;
             }
         }
     }
@@ -123,7 +123,7 @@ fn match_clusters(reference: &Partition, other: &Partition) -> HashMap<usize, us
     // Sorted so a tie between two equally overlapping clusters resolves the
     // same way on every run.
     let mut counts: Vec<((usize, usize), usize)> = overlap.into_iter().collect();
-    counts.sort_by(|a, b| a.0.cmp(&b.0));
+    counts.sort_by_key(|a| a.0);
     for ((c, o), count) in counts {
         let slot = best.entry(c).or_insert((o, 0));
         if count > slot.1 {

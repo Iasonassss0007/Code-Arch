@@ -1,5 +1,6 @@
+use codearch::cluster;
 use codearch::confidence::{self, Band};
-use codearch::contract;
+use codearch::contract::{self, RouteLink};
 use codearch::freshness::{self, Freshness, State};
 use codearch::git::CoChange;
 use codearch::graph::{
@@ -8,8 +9,10 @@ use codearch::graph::{
 use codearch::inventory::{ExcludeStats, Inventory};
 use codearch::parse::{self, FileParse, Parsers, Route, RouteInclude};
 use codearch::profile::PathMappings;
-use codearch::query;
+use codearch::query::{self, RouteEntry};
+use codearch::render;
 use codearch::resolve::{self, Resolution};
+use codearch::split;
 use codearch::types::{FileClass, FileId, FileRecord, Language, RawRef, Symbol, SymbolKind};
 use proptest::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -98,8 +101,7 @@ proptest! {
     ) {
         let count = n.min(langs.len()).min(spec_lists.len());
         let mut entries = Vec::with_capacity(count);
-        for i in 0..count {
-            let lang = langs[i];
+        for (i, &lang) in langs.iter().enumerate().take(count) {
             let rel = if i == 0 && !lang.is_python() {
                 "index.ts".to_string()
             } else if lang.is_python() {
@@ -273,8 +275,10 @@ proptest! {
             .collect();
         let inv = make_inventory(&entries);
 
-        let mut res = Resolution::default();
-        res.edges = import_edges;
+        let res = Resolution {
+            edges: import_edges,
+            ..Default::default()
+        };
 
         let cc = CoChange {
             pairs: cc_pairs,
@@ -607,8 +611,8 @@ proptest! {
             ("backend/urls.py".into(), Language::Python, FileClass::Source),
             ("backend/views.py".into(), Language::Python, FileClass::Source),
         ];
-        for i in 0..tc {
-            entries.push((format!("ui/svc{i}.ts"), Language::Ts, classes[i]));
+        for (i, &class) in classes.iter().enumerate().take(tc) {
+            entries.push((format!("ui/svc{i}.ts"), Language::Ts, class));
         }
         let inv = make_inventory(&entries);
 
@@ -644,7 +648,7 @@ proptest! {
             },
         ];
 
-        for i in 0..tc {
+        for (i, &http) in http_flags.iter().enumerate().take(tc) {
             let file_id = 2 + i;
             let mut ext = Vec::new();
             for &(from, to) in &extends_edges {
@@ -660,7 +664,7 @@ proptest! {
                     exported: true,
                     line: 1,
                 }],
-                http: http_flags[i],
+                http,
                 extends: ext,
                 url_segments: vec!["api".into(), "items".into()],
                 url_segment_seqs: vec![vec!["api".into(), "items".into()]],
@@ -978,5 +982,298 @@ proptest! {
                 src
             );
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. Index codec round-trip invariants (render/contract <-> query::parse_*)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn prop_imports_markdown_roundtrips_through_query_parser(
+        n in 2usize..12,
+        edges in prop::collection::vec((0usize..12, 0usize..12), 0..32),
+        with_spaces in any::<bool>(),
+    ) {
+        let owned_paths: Vec<String> = (0..n)
+            .map(|i| {
+                if with_spaces && i % 3 == 0 {
+                    format!("src/dir {}/mod-{i}.ts", i % 2)
+                } else {
+                    format!("pkg{}/sub/file_{i}.tsx", i % 3)
+                }
+            })
+            .collect();
+        let path_refs: Vec<&str> = owned_paths.iter().map(String::as_str).collect();
+
+        let mut in_edges = vec![Vec::new(); n];
+        for (from_raw, to_raw) in edges {
+            let (from, to) = (from_raw % n, to_raw % n);
+            if from != to {
+                in_edges[to].push(from);
+            }
+        }
+        for row in &mut in_edges {
+            row.sort_unstable();
+            row.dedup();
+        }
+
+        let built = render::import_index("prop-repo", &path_refs, &in_edges, 0.95, 1);
+        let parsed = query::parse_imports(&built.markdown);
+
+        let mut expected: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (to, imps) in in_edges.iter().enumerate() {
+            if !imps.is_empty() {
+                let mut names: Vec<String> = imps.iter().map(|&f| owned_paths[f].clone()).collect();
+                names.sort();
+                expected.insert(owned_paths[to].clone(), names);
+            }
+        }
+        prop_assert_eq!(&parsed, &expected);
+        prop_assert_eq!(built.imported_files, expected.len());
+        prop_assert_eq!(
+            built.imports,
+            expected.values().map(Vec::len).sum::<usize>()
+        );
+
+        // Forward index must invert every edge cleanly.
+        let forward = query::forward_index(&parsed);
+        for (target, imps) in &expected {
+            for imp in imps {
+                prop_assert!(
+                    forward.get(imp).is_some_and(|deps| deps.contains(target)),
+                    "forward_index missing edge {imp} -> {target}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prop_routes_markdown_roundtrips_through_query_parser(
+        link_specs in prop::collection::vec(
+            (
+                "[A-Za-z][A-Za-z0-9_]{1,12}",
+                0usize..3,
+                prop::collection::vec("[a-z0-9/_-]{1,14}", 1..4),
+                prop::collection::vec(3usize..8, 1..4),
+            ),
+            1..8,
+        ),
+    ) {
+        let entries: Vec<(String, Language, FileClass)> = (0..8)
+            .map(|i| {
+                if i < 3 {
+                    (format!("backend/views_{i}.py"), Language::Python, FileClass::Source)
+                } else {
+                    (format!("ui/client_{i}.ts"), Language::Ts, FileClass::Source)
+                }
+            })
+            .collect();
+        let inv = make_inventory(&entries);
+
+        let mut links: Vec<RouteLink> = link_specs
+            .into_iter()
+            .map(|(view, vf, mut routes, mut callers)| {
+                routes.sort();
+                routes.dedup();
+                callers.sort_unstable();
+                callers.dedup();
+                RouteLink { view, view_file: vf, routes, callers }
+            })
+            .collect();
+        links.sort_by(|a, b| (a.view_file, &a.view).cmp(&(b.view_file, &b.view)));
+        links.dedup_by(|a, b| a.view_file == b.view_file && a.view == b.view);
+
+        let md = contract::routes_markdown(&inv, &links);
+        let parsed = query::parse_routes(&md);
+
+        let mut expected: BTreeMap<String, Vec<RouteEntry>> = BTreeMap::new();
+        for l in &links {
+            expected.entry(l.view.clone()).or_default().push(RouteEntry {
+                file: inv.get(l.view_file).rel.clone(),
+                routes: l.routes.clone(),
+                callers: l.callers.iter().map(|&c| inv.get(c).rel.clone()).collect(),
+            });
+        }
+        prop_assert_eq!(parsed, expected);
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. Cluster & split partition coverage, determinism, and bijection
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn prop_cluster_and_split_cover_all_files_deterministically(
+        n in 1usize..18,
+        import_edges in prop::collection::vec((0usize..18, 0usize..18), 0..36),
+        max_domains in 1usize..8,
+        seed in any::<u64>(),
+    ) {
+        let entries: Vec<(String, Language, FileClass)> = (0..n)
+            .map(|i| (format!("mod{}/f{i}.ts", i % 4), Language::Ts, FileClass::Source))
+            .collect();
+        let inv = make_inventory(&entries);
+        let rels: Vec<String> = inv.files.iter().map(|f| f.rel.clone()).collect();
+        let res = Resolution { edges: import_edges, ..Default::default() };
+        let g = graph::build(&inv, &res, &CoChange::default(), &[]);
+
+        let p1 = cluster::partition_targeting(&g, max_domains, seed);
+        let p2 = cluster::partition_targeting(&g, max_domains, seed);
+        prop_assert_eq!(&p1.membership, &p2.membership);
+        prop_assert_eq!(p1.count, p2.count);
+        prop_assert_eq!(p1.membership.len(), n);
+        let unique_clusters: HashSet<usize> = p1.membership.iter().copied().collect();
+        for &c in &unique_clusters {
+            prop_assert!(c < p1.count);
+        }
+        prop_assert_eq!(unique_clusters.len(), p1.count);
+
+        let u1 = split::coarse(&g, &rels, seed, max_domains);
+        let u2 = split::coarse(&g, &rels, seed, max_domains);
+        prop_assert_eq!(u1.len(), u2.len());
+        let mut seen = vec![0usize; n];
+        for (a, b) in u1.iter().zip(&u2) {
+            prop_assert_eq!(a.kind, b.kind);
+            prop_assert_eq!(&a.files, &b.files);
+            prop_assert!(!a.files.is_empty());
+            for &f in &a.files {
+                prop_assert!(f < n);
+                seen[f] += 1;
+            }
+        }
+        prop_assert!(seen.iter().all(|&c| c == 1), "coarse units must cover every file once: {seen:?}");
+
+        // align_by_files on reversed unit list must produce an exact bijection.
+        let orig_files: Vec<Vec<FileId>> = u1.iter().map(|u| u.files.clone()).collect();
+        let rev_files: Vec<Vec<FileId>> = orig_files.iter().rev().cloned().collect();
+        let aligned = split::align_by_files(&orig_files, &rev_files);
+        prop_assert_eq!(aligned.len(), orig_files.len());
+        let mut target_slots: Vec<usize> = aligned.clone();
+        target_slots.sort_unstable();
+        let expected_slots: Vec<usize> = (0..orig_files.len()).collect();
+        prop_assert_eq!(target_slots, expected_slots);
+        for (src_idx, &dst_idx) in aligned.iter().enumerate() {
+            let mut a = orig_files[src_idx].clone();
+            let mut b = rev_files[dst_idx].clone();
+            a.sort_unstable();
+            b.sort_unstable();
+            prop_assert_eq!(a, b);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum FreshOp {
+    EditBase,
+    AddUser(usize),
+    DeleteUser(usize),
+    EditTsConfig(bool),
+    QueryReadOnly,
+    QueryRefresh,
+    CorruptManifest,
+}
+
+fn arb_fresh_op() -> impl Strategy<Value = FreshOp> {
+    prop_oneof![
+        Just(FreshOp::EditBase),
+        (0usize..3).prop_map(FreshOp::AddUser),
+        (0usize..3).prop_map(FreshOp::DeleteUser),
+        any::<bool>().prop_map(FreshOp::EditTsConfig),
+        Just(FreshOp::QueryReadOnly),
+        Just(FreshOp::QueryRefresh),
+        Just(FreshOp::CorruptManifest),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// Stateful oracle test for freshness + incremental cache:
+    /// - Read-only checks never mutate `.codearch/imports.md` or `cache/manifest.json`.
+    /// - Whenever `freshness::resolve` reports `State::Fresh`, the cached `imports.md`
+    ///   parses identically to a cold from-scratch index of the same repo.
+    #[test]
+    fn prop_stateful_freshness_model_matches_cold_oracle(
+        ops in prop::collection::vec(arb_fresh_op(), 1..10),
+    ) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = std::env::temp_dir().join(format!("codearch-prop-fresh-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        let dir = tmp.join("state");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/base.ts"), "export const base = 0;\n").unwrap();
+        std::fs::write(
+            repo.join("tsconfig.json"),
+            r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
+        )
+        .unwrap();
+
+        let mut rev = 1usize;
+        for op in ops {
+            rev += 1;
+            match op {
+                FreshOp::EditBase => {
+                    let pad = " ".repeat(rev);
+                    std::fs::write(
+                        repo.join("src/base.ts"),
+                        format!("export const base = {rev};{pad}\n"),
+                    )
+                    .unwrap();
+                }
+                FreshOp::AddUser(k) => {
+                    let pad = " ".repeat(rev);
+                    std::fs::write(
+                        repo.join(format!("src/u{k}.ts")),
+                        format!("import {{ base }} from '@/base';\nexport const u{k} = base + {rev};{pad}\n"),
+                    )
+                    .unwrap();
+                }
+                FreshOp::DeleteUser(k) => {
+                    let _ = std::fs::remove_file(repo.join(format!("src/u{k}.ts")));
+                }
+                FreshOp::EditTsConfig(valid_alias) => {
+                    let target = if valid_alias { "src/*" } else { "missing/*" };
+                    let pad = " ".repeat(rev);
+                    std::fs::write(
+                        repo.join("tsconfig.json"),
+                        format!("{{\"compilerOptions\":{{\"baseUrl\":\".\",\"paths\":{{\"@/*\":[\"{target}\"]}}}}}}{pad}\n"),
+                    )
+                    .unwrap();
+                }
+                FreshOp::CorruptManifest => {
+                    let m = dir.join("cache").join("manifest.json");
+                    if m.is_file() {
+                        std::fs::write(&m, "{corrupt").unwrap();
+                    }
+                }
+                FreshOp::QueryReadOnly => {
+                    let imp_before = std::fs::read(dir.join("imports.md")).ok();
+                    let man_before = std::fs::read(dir.join("cache").join("manifest.json")).ok();
+                    let f = freshness::resolve(&repo, &dir, false);
+                    prop_assert_eq!(std::fs::read(dir.join("imports.md")).ok(), imp_before);
+                    prop_assert_eq!(std::fs::read(dir.join("cache").join("manifest.json")).ok(), man_before);
+                    if f.state == State::Fresh {
+                        let cold_dir = tmp.join(format!("cold-{rev}"));
+                        freshness::rebuild(&repo, &cold_dir).unwrap();
+                        let live = query::parse_imports(&std::fs::read_to_string(dir.join("imports.md")).unwrap());
+                        let cold = query::parse_imports(&std::fs::read_to_string(cold_dir.join("imports.md")).unwrap());
+                        prop_assert_eq!(live, cold);
+                    }
+                }
+                FreshOp::QueryRefresh => {
+                    let f = freshness::resolve(&repo, &dir, true);
+                    prop_assert_eq!(f.state, State::Fresh);
+                    prop_assert!(f.refresh_error.is_none());
+                    let cold_dir = tmp.join(format!("cold-{rev}"));
+                    freshness::rebuild(&repo, &cold_dir).unwrap();
+                    let live = query::parse_imports(&std::fs::read_to_string(dir.join("imports.md")).unwrap());
+                    let cold = query::parse_imports(&std::fs::read_to_string(cold_dir.join("imports.md")).unwrap());
+                    prop_assert_eq!(live, cold);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

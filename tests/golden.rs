@@ -729,3 +729,32 @@ fn zero_edge_entry_file_and_deleted_absolute_path_report_cleanly() {
     assert_eq!(del_out.status.code(), Some(0), "deleted abs path exit: {}", stderr_text(&del_out));
     assert_eq!(del_out.stdout, b"1  src/main.ts\n");
 }
+
+#[test]
+fn index_run_warns_only_for_generated_codebase_map() {
+    let scratch = copy_fixture("tier1");
+    let map_run = codearch(&[
+        std::ffi::OsString::from("--map"),
+        scratch.path.as_os_str().to_os_string(),
+    ]);
+    assert_eq!(map_run.status.code(), Some(0), "map run: {}", stderr_text(&map_run));
+    assert!(scratch.path.join("CODEBASE.md").is_file());
+
+    let idx_run = codearch(&[scratch.path.as_os_str().to_os_string()]);
+    assert_eq!(idx_run.status.code(), Some(0), "index run: {}", stderr_text(&idx_run));
+    let stdout = String::from_utf8(idx_run.stdout).expect("utf-8");
+    assert!(
+        stdout.contains("CODEBASE.md is from an earlier run and is no longer updated"),
+        "expected stale map notice in stdout:\n{stdout}"
+    );
+
+    // Hand-written CODEBASE.md must not trigger the stale-map notice.
+    write_file(&scratch.path.join("CODEBASE.md"), "# Architecture Notes\n\nManual doc.\n");
+    let manual_run = codearch(&[scratch.path.as_os_str().to_os_string()]);
+    assert_eq!(manual_run.status.code(), Some(0));
+    let manual_stdout = String::from_utf8(manual_run.stdout).expect("utf-8");
+    assert!(
+        !manual_stdout.contains("CODEBASE.md is from an earlier run"),
+        "unexpected stale map notice for manual file:\n{manual_stdout}"
+    );
+}

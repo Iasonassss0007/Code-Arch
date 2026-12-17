@@ -153,10 +153,19 @@ pub fn route_join_with_imports(inv: &Inventory, parsed: &[FileParse], import_edg
             break;
         }
     }
-    let callers: Vec<(FileId, HashSet<&str>, Vec<Vec<&str>>)> = ts
+    struct CallerEvidence<'a> {
+        file: FileId,
+        segs: HashSet<&'a str>,
+        seqs: Vec<Vec<&'a str>>,
+    }
+    let callers: Vec<CallerEvidence<'_>> = ts
         .iter()
         .filter(|p| http.contains(&p.file))
-        .map(|p| (p.file, p.url_segments.iter().map(String::as_str).collect(), p.url_segment_seqs.iter().map(|s| s.iter().map(String::as_str).collect()).collect()))
+        .map(|p| CallerEvidence {
+            file: p.file,
+            segs: p.url_segments.iter().map(String::as_str).collect(),
+            seqs: p.url_segment_seqs.iter().map(|s| s.iter().map(String::as_str).collect()).collect(),
+        })
         .collect();
 
     let strip_mount = |segs: &[String]| -> Vec<String> {
@@ -178,9 +187,9 @@ pub fn route_join_with_imports(inv: &Inventory, parsed: &[FileParse], import_edg
         };
         let entry = links.entry((r.view.clone(), view_file)).or_default();
         entry.0.push(key.join("/"));
-        for (file, segs, seqs) in &callers {
-            if key.iter().all(|k| segs.contains(k)) && !shadowed(&key, seqs, &all_keys) {
-                entry.1.push(*file);
+        for caller in &callers {
+            if key.iter().all(|k| caller.segs.contains(k)) && !shadowed(&key, &caller.seqs, &all_keys) {
+                entry.1.push(caller.file);
             }
         }
     }

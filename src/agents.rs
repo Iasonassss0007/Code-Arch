@@ -8,9 +8,8 @@
 //! Fails  A start marker without its end marker (or the reverse, or out of
 //!        order): the merge refuses rather than guessing where the block ends.
 //!
-//! Pure functions; the CLI does the reading and writing. The wording follows
-//! the eval tool descriptions (`eval/openrouter_agent.py` `IMPORTERS_TOOL`,
-//! `ROUTES_TOOL`) so the shipped guidance matches what was measured.
+//! Pure functions; the CLI does the reading and writing. Kept aligned with
+//! `skills/codearch/SKILL.md` (MCP-first, concise CLI fallback).
 
 pub const START: &str = "<!-- codearch:start -->";
 pub const END: &str = "<!-- codearch:end -->";
@@ -22,16 +21,15 @@ pub fn block(has_routes: bool) -> String {
         START,
         "## Code lookups (codearch)",
         "",
-        "This repository is indexed by codearch. Use these lookups instead of guessing from search:",
+        "Prefer the `codearch` MCP tools (`importers`, `deps`, `route_callers`) when connected (`codearch mcp` refreshes automatically). CLI fallback:",
         "",
         "- `codearch importers <file> [--depth N] [--json]`: every file that imports `<file>`, directly (depth 1) or \
-transitively, from a static import index. Run it before changing a file to see what else is affected.",
+transitively, from a static import index. Run before changing a file to see what else is affected.",
         "- `codearch deps <file> [--json]`: every first-party file imported by `<file>`.",
-        "- `codearch mcp` serves these lookups over stdio and refreshes automatically.",
     ];
     if has_routes {
         lines.push(
-            "- `codearch callers <View>` or `codearch callers --path <route>`: frontend files requesting that backend route, each with its direct importers.",
+            "- `codearch callers <View> [--json]` or `codearch callers --path <route> [--json]`: frontend files requesting that backend route, each with its direct importers.",
         );
     }
     lines.extend([

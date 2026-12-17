@@ -1,4 +1,5 @@
 //! Code Arch — deterministic local code-graph analysis and map generation.
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod agents;
 pub mod cache;
@@ -227,10 +228,10 @@ pub fn run(opts: &Options) -> Result<RunReport> {
 
     if !opts.map {
         std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        let (imports_path, routes_path) = write_indexes(&dir, &inv, &imports, &route_links)?;
         if let Err(e) = store.save(&dir) {
             eprintln!("warning: cannot write cache: {e:#}");
         }
-        let (imports_path, routes_path) = write_indexes(&dir, &inv, &imports, &route_links)?;
         timer.done("indexes+write");
         report.imports_path = imports_path;
         report.routes_path = routes_path;
@@ -255,7 +256,15 @@ pub fn run(opts: &Options) -> Result<RunReport> {
     timer.done("rank");
     let stability = confidence::file_stability(&g, &part, opts.max_domains, opts.seed);
     timer.done("stability");
-    let summaries = label::summarize(&inv, &parsed, &res, &g, &part, &scores, &routes);
+    let sum_input = label::SummarizeInput {
+        inv: &inv,
+        parsed: &parsed,
+        res: &res,
+        g: &g,
+        scores: &scores,
+        routes: &routes,
+    };
+    let summaries = label::summarize(&sum_input, &part);
     timer.done("summarize");
     let mut taken = Vec::new();
     let labels: Vec<Label> = summaries.iter().map(|s| label_one(s, &mut taken)).collect();
@@ -303,7 +312,7 @@ pub fn run(opts: &Options) -> Result<RunReport> {
         hubs: &hubs,
         confidence: &conf,
         flows: &domain_flows,
-        cochange_pairs: cc.has_history().then(|| cc.pairs.len()),
+        cochange_pairs: cc.has_history().then_some(cc.pairs.len()),
         contracts: contracts.len(),
         semantic_contracts: semantic_contracts.len(),
         has_routes: !route_links.is_empty(),
@@ -319,22 +328,22 @@ pub fn run(opts: &Options) -> Result<RunReport> {
         let r = rendered.as_ref().expect("flat path always renders");
         (r.markdown.clone(), None, r.tokens, summaries.len())
     } else {
-        render_split(&inv, &parsed, &res, &g, &scores, &routes, &rels, &cc, opts, &dir, &map_input, &summaries, &labels, &mut taken)?
+        render_split(&sum_input, &rels, &cc, opts, &dir, &map_input, &mut taken)?
     };
-    std::fs::write(&out_path, &markdown).with_context(|| format!("cannot write {}", out_path.display()))?;
+    cache::write_atomic(&out_path, &markdown)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    if let Err(e) = store.save(&dir) {
-        eprintln!("warning: cannot write cache: {e:#}");
-    }
     let (imports_path, routes_path) = write_indexes(&dir, &inv, &imports, &route_links)?;
     let index_path = if opts.write_index {
         let p = dir.join("index.json");
-        let json = render::index_json(&inv, &res, &summaries, &labels, &conf, &domain_flows, map_tokens, index_hierarchy);
-        std::fs::write(&p, json).with_context(|| format!("cannot write {}", p.display()))?;
+        let json = render::index_json(&map_input, map_tokens, index_hierarchy);
+        cache::write_atomic(&p, &json)?;
         Some(p)
     } else {
         None
     };
+    if let Err(e) = store.save(&dir) {
+        eprintln!("warning: cannot write cache: {e:#}");
+    }
     timer.done("render+write");
 
     report.map = true;
@@ -357,23 +366,16 @@ pub fn run(opts: &Options) -> Result<RunReport> {
     Ok(report)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_split(
-    inv: &inventory::Inventory,
-    parsed: &[parse::FileParse],
-    res: &resolve::Resolution,
-    g: &graph::CodeGraph,
-    scores: &[f64],
-    routes: &[types::RouteHint],
+    sum_input: &label::SummarizeInput<'_>,
     rels: &[String],
     cc: &git::CoChange,
     opts: &Options,
     dir: &Path,
-    map_input: &render::MapInput,
-    summaries: &[label::ClusterSummary],
-    labels: &[Label],
+    map_input: &render::MapInput<'_>,
     taken: &mut Vec<String>,
 ) -> Result<(String, Option<serde_json::Value>, usize, usize)> {
+    let (inv, g, summaries, labels) = (sum_input.inv, sum_input.g, map_input.summaries, map_input.labels);
     let mut units = split::coarse(g, rels, opts.seed, opts.max_domains);
     let mut file_unit = vec![0usize; inv.len()];
     for (u, unit) in units.iter().enumerate() {
@@ -390,7 +392,7 @@ fn render_split(
         }
     }
     let part_coarse = cluster::Partition { membership: file_unit, count: units.len() };
-    let coarse_summaries = label::summarize(inv, parsed, res, g, &part_coarse, scores, routes);
+    let coarse_summaries = label::summarize(sum_input, &part_coarse);
     let unit_files: Vec<Vec<FileId>> = units.iter().map(|u| u.files.clone()).collect();
     let coarse_files: Vec<Vec<FileId>> = coarse_summaries.iter().map(|s| s.files.clone()).collect();
     let new_pos: Vec<usize> = split::align_by_files(&unit_files, &coarse_files)
@@ -454,7 +456,8 @@ fn render_split(
                         break;
                     }
                 }
-                std::fs::write(domains_dir.join(format!("{slug}.md")), &md).with_context(|| format!("cannot write domain {slug}"))?;
+                cache::write_atomic(&domains_dir.join(format!("{slug}.md")), &md)
+                    .with_context(|| format!("cannot write domain {slug}"))?;
             }
             return Ok((root, Some(split::hierarchy_json(&units, &names, &parent)), root_tokens, units.len()));
         }
@@ -502,8 +505,10 @@ mod tests {
             manifests: Vec::new(),
             excluded: Default::default(),
         };
-        let mut res = resolve::Resolution::default();
-        res.unresolved = vec![(0, "./missing".into()), (9, "./gone".into()), (0, "./a".into())];
+        let res = resolve::Resolution {
+            unresolved: vec![(0, "./missing".into()), (9, "./gone".into()), (0, "./a".into())],
+            ..Default::default()
+        };
         assert_eq!(unresolved_pairs(&inv, &res), vec![("?".into(), "./gone".into()), ("src/app.ts".into(), "./a".into()), ("src/app.ts".into(), "./missing".into())]);
         let mut store = cache::Store::empty();
         store.files.insert("a.ts".into(), cache::StoredFile { hash: "h1".into(), ..Default::default() });
@@ -553,7 +558,7 @@ mod tests {
         let full = run(&Options { root: flow_root.clone(), out: Some(tmp.join("f.md")), codearch_dir: Some(tmp.join("fs")), no_git: true, ..Options::default() }).unwrap();
         assert!(full.flows > 0 && !full.flows_dropped);
         let tight = run(&Options { root: flow_root, out: Some(tmp.join("t.md")), codearch_dir: Some(tmp.join("fs")), write_index: false, no_git: true, budget: full.map_tokens - 1, ..Options::default() }).unwrap();
-        assert!(tight.flows_dropped && tight.map_tokens <= full.map_tokens - 1);
+        assert!(tight.flows_dropped && tight.map_tokens < full.map_tokens);
 
         let xroot = tmp.join("xlang");
         write_rel(&xroot, "frontend/api.ts", "export async function getUsers() { return fetch('/api/users'); }\n");

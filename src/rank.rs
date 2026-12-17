@@ -78,12 +78,12 @@ pub fn pagerank(g: &CodeGraph) -> Vec<f64> {
             *slot = leak;
         }
 
-        for i in 0..n {
+        for (i, &score) in rank.iter().enumerate() {
             let outs = &g.out_edges[i];
             if outs.is_empty() {
                 continue;
             }
-            let share = DAMPING * rank[i] / outs.len() as f64;
+            let share = DAMPING * score / outs.len() as f64;
             for &j in outs {
                 next[j] += share;
             }

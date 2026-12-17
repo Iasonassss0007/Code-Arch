@@ -104,6 +104,10 @@ pub fn rebuild(repo: &Path, dir: &Path) -> anyhow::Result<()> {
     crate::run(&Options { root: repo.to_path_buf(), codearch_dir: Some(dir.to_path_buf()), map: false, ..Options::default() }).map(|_| ())
 }
 
+const DEFAULT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const STALE_LOCK_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
 struct RebuildLock(std::path::PathBuf);
 impl Drop for RebuildLock {
     fn drop(&mut self) {
@@ -111,37 +115,73 @@ impl Drop for RebuildLock {
     }
 }
 
-fn acquire_rebuild_lock(dir: &Path) -> Option<RebuildLock> {
+enum LockOutcome {
+    Acquired(RebuildLock),
+    Contended,
+    IoError(String),
+}
+
+fn acquire_rebuild_lock(
+    dir: &Path,
+    max_wait: std::time::Duration,
+    stale_after: std::time::Duration,
+) -> LockOutcome {
     let cache_dir = dir.join("cache");
-    std::fs::create_dir_all(&cache_dir).ok()?;
+    if let Err(e) = std::fs::create_dir_all(&cache_dir) {
+        return LockOutcome::IoError(e.to_string());
+    }
     let lock_path = cache_dir.join(".rebuild.lock");
-    for _ in 0..40 {
+    let deadline = std::time::Instant::now() + max_wait;
+    loop {
         match std::fs::OpenOptions::new().create_new(true).write(true).open(&lock_path) {
-            Ok(_) => return Some(RebuildLock(lock_path)),
+            Ok(mut f) => {
+                use std::io::Write;
+                let _ = writeln!(f, "pid={}", std::process::id());
+                return LockOutcome::Acquired(RebuildLock(lock_path));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 if std::fs::metadata(&lock_path)
                     .and_then(|m| m.modified())
                     .ok()
                     .and_then(|m| std::time::SystemTime::now().duration_since(m).ok())
-                    .is_some_and(|age| age.as_secs() > 60)
+                    .is_some_and(|age| age > stale_after)
                 {
                     let _ = std::fs::remove_file(&lock_path);
                     continue;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                if std::time::Instant::now() >= deadline {
+                    return LockOutcome::Contended;
+                }
+                std::thread::sleep(LOCK_POLL);
             }
-            Err(_) => return None,
+            Err(e) => return LockOutcome::IoError(e.to_string()),
         }
     }
-    None
 }
 
 pub fn resolve(repo: &Path, dir: &Path, allow_rebuild: bool) -> Freshness {
+    resolve_with_wait(repo, dir, allow_rebuild, DEFAULT_LOCK_WAIT)
+}
+
+fn resolve_with_wait(repo: &Path, dir: &Path, allow_rebuild: bool, max_wait: std::time::Duration) -> Freshness {
     let mut found = check(repo, dir);
     if !allow_rebuild || found.state == State::Fresh {
         return found;
     }
-    let _lock = acquire_rebuild_lock(dir);
+    let _lock = match acquire_rebuild_lock(dir, max_wait, STALE_LOCK_AGE) {
+        LockOutcome::Acquired(lock) => lock,
+        LockOutcome::Contended => {
+            found = check(repo, dir);
+            if found.state != State::Fresh {
+                found.refresh_error = Some("index rebuild already in progress by another process".into());
+            }
+            return found;
+        }
+        LockOutcome::IoError(e) => {
+            found.refresh_error = Some(format!("cannot acquire rebuild lock: {e}"));
+            return found;
+        }
+    };
     found = check(repo, dir);
     if found.state == State::Fresh {
         return found;
@@ -287,5 +327,54 @@ mod tests {
         assert_eq!(stale.summary_line(), "index: stale (3 files changed, e.g. src/a.ts), written 42 min ago; run codearch");
         assert_eq!(Freshness { state: State::Fresh, changed_count: 0, changed: vec![], ..stale.clone() }.summary_line(), "index: fresh, written 42 min ago");
         assert_eq!(Freshness { state: State::Unknown, index_age_minutes: None, changed_count: 0, changed: vec![], ..stale }.summary_line(), "index: freshness unknown; run codearch");
+    }
+
+    #[test]
+    fn contended_lock_refuses_unlocked_rebuild() {
+        let fx = Fixture::new("contended");
+        fx.index();
+        let before = std::fs::read(fx.dir.join("imports.md")).unwrap();
+        fx.write("src/c.ts", "import { a } from \"./a\";\nexport const c = a;\n");
+        let lock_path = fx.dir.join("cache").join(".rebuild.lock");
+        std::fs::write(&lock_path, "pid=999999\n").unwrap();
+
+        let res = resolve_with_wait(&fx.repo, &fx.dir, true, std::time::Duration::from_millis(60));
+        assert_eq!(res.state, State::Stale);
+        assert!(!res.refreshed);
+        assert!(
+            res.refresh_error.as_deref().is_some_and(|e| e.contains("already in progress")),
+            "expected contention error, got: {:?}",
+            res.refresh_error
+        );
+        assert_eq!(std::fs::read(fx.dir.join("imports.md")).unwrap(), before);
+        assert!(lock_path.exists(), "must not delete another process's active lock");
+    }
+
+    #[test]
+    fn concurrent_resolves_share_rebuild_cleanly() {
+        let fx = Fixture::new("concurrent");
+        fx.index();
+        fx.write("src/c.ts", "import { a } from \"./a\";\nexport const c = a;\n");
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let repo = fx.repo.clone();
+            let dir = fx.dir.clone();
+            handles.push(std::thread::spawn(move || resolve(&repo, &dir, true)));
+        }
+        let results: Vec<Freshness> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for r in &results {
+            assert_eq!(r.state, State::Fresh, "unexpected state: {r:?}");
+            assert!(r.refresh_error.is_none(), "unexpected error: {r:?}");
+        }
+        assert!(results.iter().any(|r| r.refreshed));
+        let imports = std::fs::read_to_string(fx.dir.join("imports.md")).unwrap();
+        assert!(imports.contains("src/c.ts"));
+        assert!(!fx.dir.join("cache").join(".rebuild.lock").exists());
+        let leftover_tmp = std::fs::read_dir(&fx.dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover_tmp, "leftover .tmp file after concurrent rebuild");
     }
 }
