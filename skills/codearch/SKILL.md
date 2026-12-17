@@ -17,6 +17,7 @@ If the `codearch` MCP server is connected, call its tools directly — indexing 
 | What does this file import? | `deps(path="src/auth.ts")` |
 | Which frontend files call this backend view? | `route_callers(view="TagViewSet")` |
 | Which frontend files call this route? | `route_callers(path="/api/tags/")` |
+| What is the blast radius / which tests to run for my changes? | `impact()` (uses `git diff`, or pass `paths: [...]`, `base: "main"`, `tests_only: true`) |
 
 Pass an absolute `path` or `repo` if working across multiple repositories.
 
@@ -30,6 +31,7 @@ If MCP is not connected:
    - `codearch deps <file> --refresh`
    - `codearch callers <ViewName> --refresh`
    - `codearch callers --path /api/tags/ --refresh`
+   - `codearch impact [files... | --diff [--base main]] [--tests-only] --refresh`
 
 ## When to use grep instead
 

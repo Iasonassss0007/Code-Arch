@@ -304,6 +304,67 @@ fn normalize(pairs: &mut [((FileId, FileId), f64)]) {
     }
 }
 
+/// Returns repo-relative forward-slashed paths changed in the working tree
+/// (staged, unstaged, and untracked non-ignored files), or relative to `base`
+/// (from `merge-base(base, HEAD)` through the current working tree).
+pub fn changed_files(root: &Path, base: Option<&str>) -> Result<Vec<String>, String> {
+    let run_git = |args: &[&str]| -> Result<String, String> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .map_err(|e| format!("failed to run git: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                format!("git {} failed with status {}", args.join(" "), out.status)
+            } else {
+                err
+            });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+
+    let mut paths = Vec::new();
+    if let Some(base_ref) = base {
+        let diff_out = match run_git(&["merge-base", base_ref, "HEAD"]) {
+            Ok(mb) if !mb.trim().is_empty() => run_git(&["diff", "--name-only", mb.trim()])?,
+            _ => run_git(&["diff", "--name-only", base_ref])?,
+        };
+        paths.extend(parse_name_only(&diff_out));
+    } else {
+        match run_git(&["diff", "--name-only", "HEAD"]) {
+            Ok(out) => paths.extend(parse_name_only(&out)),
+            Err(err) => {
+                // Unborn HEAD (fresh repo with no commits): fall back to staged + unstaged.
+                if run_git(&["rev-parse", "--verify", "HEAD"]).is_err() {
+                    paths.extend(parse_name_only(&run_git(&["diff", "--name-only", "--cached"])?));
+                    paths.extend(parse_name_only(&run_git(&["diff", "--name-only"])?));
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    if let Ok(untracked) = run_git(&["ls-files", "--others", "--exclude-standard"]) {
+        paths.extend(parse_name_only(&untracked));
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+fn parse_name_only(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| l.replace('\\', "/"))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,5 +594,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         assert!(!cc.has_history());
         assert!(cc.is_empty());
+    }
+
+    #[test]
+    fn changed_files_reads_working_tree_and_base_diff() {
+        assert_eq!(parse_name_only("src\\a.ts\n\nsrc/b.ts\n"), vec!["src/a.ts", "src/b.ts"]);
+        let tmp = std::env::temp_dir().join(format!("codearch-git-diff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git").arg("-C").arg(&tmp).args(args).status().unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(tmp.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(tmp.join("src/b.ts"), "export const b = 1;\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+        assert!(changed_files(&tmp, None).unwrap().is_empty());
+
+        git(&["checkout", "-b", "feat"]);
+        std::fs::write(tmp.join("src/a.ts"), "export const a = 2;\n").unwrap();
+        git(&["add", "src/a.ts"]);
+        git(&["commit", "-m", "edit a"]);
+        std::fs::write(tmp.join("src/new.ts"), "export const n = 1;\n").unwrap();
+
+        assert_eq!(changed_files(&tmp, None).unwrap(), vec!["src/new.ts"]);
+        assert_eq!(changed_files(&tmp, Some("main")).unwrap(), vec!["src/a.ts", "src/new.ts"]);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

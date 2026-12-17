@@ -2,10 +2,11 @@
 
 Local code-graph MCP server for AI coding agents — TypeScript, JavaScript, and Python (including `.vue`/`.svelte` and monorepos).
 
-Gives agents three instant lookups without grepping:
+Gives agents four instant lookups without grepping:
 - **`importers`** — every file that imports a file, directly or transitively
 - **`deps`** — every first-party file a file imports
 - **`route_callers`** — frontend files calling a Django, Flask, or FastAPI route (by view name or route path)
+- **`impact`** — combined blast radius for changed files or `git diff`: affected source files, affected tests (`--tests-only`), and cross-language route callers
 
 Indexes automatically on first call, refreshes when files change, and stores its cache outside your repo so `git status` stays clean.
 
@@ -59,6 +60,7 @@ codearch importers src/lib/auth.ts # who imports this file
 codearch deps src/lib/auth.ts      # what this file imports
 codearch callers TagViewSet        # frontend callers of a backend view
 codearch callers --path /tags/     # same, by route path
+codearch impact --diff --tests-only # affected tests for current git diff
 ```
 
 </details>

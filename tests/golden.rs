@@ -758,3 +758,46 @@ fn index_run_warns_only_for_generated_codebase_map() {
         "unexpected stale map notice for manual file:\n{manual_stdout}"
     );
 }
+
+#[test]
+fn impact_cli_bridges_xlang_routes_tests_only_and_git_diff() {
+    let scratch = copy_fixture("xlang");
+    write_file(
+        &scratch.path.join("frontend/list.test.ts"),
+        "import { renderUsers } from './list';\nexport const check = renderUsers;\n",
+    );
+    index(&scratch.path);
+
+    let out = query(&scratch.path, &["impact", "backend/db.py", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "impact json: {}", stderr_text(&out));
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).expect("impact json");
+    assert_eq!(val["changed"], serde_json::json!(["backend/db.py"]));
+    assert_eq!(
+        val["affected_tests"],
+        serde_json::json!([{"path": "frontend/list.test.ts", "depth": 4}])
+    );
+    assert_eq!(val["affected_routes"][0]["view"], "users");
+
+    let tests_only = query(&scratch.path, &["impact", "backend/db.py", "--tests-only"]);
+    assert_eq!(tests_only.status.code(), Some(0));
+    assert_eq!(tests_only.stdout, b"frontend/list.test.ts\n");
+
+    // Verify zero-arg / --diff mode inside a real git repository.
+    let git = |args: &[&str]| {
+        let status = Command::new("git").arg("-C").arg(&scratch.path).args(args).status().unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "initial"]);
+
+    write_file(
+        &scratch.path.join("backend/db.py"),
+        "def list_users():\n    return [{'id': 1}]\n",
+    );
+    let diff_out = query(&scratch.path, &["impact", "--diff", "--tests-only", "--refresh"]);
+    assert_eq!(diff_out.status.code(), Some(0), "impact --diff: {}", stderr_text(&diff_out));
+    assert_eq!(diff_out.stdout, b"frontend/list.test.ts\n");
+}

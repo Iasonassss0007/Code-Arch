@@ -76,6 +76,25 @@ enum Commands {
         #[arg(long)]
         codearch_dir: Option<PathBuf>,
     },
+    Impact {
+        files: Vec<String>,
+        #[arg(long, conflicts_with = "files")]
+        diff: bool,
+        #[arg(long, conflicts_with = "files")]
+        base: Option<String>,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        depth: Option<u64>,
+        #[arg(long)]
+        tests_only: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, help = REFRESH_HELP)]
+        refresh: bool,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        codearch_dir: Option<PathBuf>,
+    },
     Mcp {
         #[arg(long, conflicts_with = "no_refresh")]
         refresh: bool,
@@ -284,6 +303,47 @@ fn run_command(command: &Commands) -> i32 {
             };
             emit_outcome(query::answer_callers(&routes, imports.as_ref(), target, fresh), *json)
         }
+        Commands::Impact { files, diff: _, base, depth, tests_only, json, refresh, repo, codearch_dir } => {
+            let (repo, dir) = repo_and_dir(repo, codearch_dir);
+            let changed = if !files.is_empty() {
+                let mut norm = Vec::with_capacity(files.len());
+                for f in files {
+                    match query::normalize_target(&repo, f) {
+                        Ok(p) => norm.push(p),
+                        Err(e) => {
+                            eprintln!("{e}");
+                            return 2;
+                        }
+                    }
+                }
+                norm
+            } else {
+                match codearch::git::changed_files(&repo, base.as_deref()) {
+                    Ok(paths) => paths,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return 2;
+                    }
+                }
+            };
+            let fresh = codearch::freshness::resolve(&repo, &dir, *refresh);
+            let text = match query::index_text(&dir, "imports.md", &repo.display().to_string()) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("{e}");
+                    eprintln!("{}", fresh.summary_line());
+                    return 2;
+                }
+            };
+            let imports = query::parse_imports(&text);
+            let routes = query::index_text(&dir, "routes.md", "").ok().map(|t| query::parse_routes(&t));
+            let req = query::ImpactQuery {
+                changed: &changed,
+                depth: depth.map(|d| d as usize),
+                tests_only: *tests_only,
+            };
+            emit_outcome(query::answer_impact(&imports, routes.as_ref(), &req, fresh), *json)
+        }
         Commands::Mcp { refresh: _, no_refresh, repo, codearch_dir } => {
             let server = codearch::mcp::Server::auto(repo.clone(), codearch_dir.clone()).with_refresh(!*no_refresh);
             let stdin = std::io::stdin();
@@ -420,5 +480,8 @@ mod tests {
         assert!(matches!(cli(&["mcp", "--no-refresh"]).command, Some(Commands::Mcp { no_refresh: true, .. })));
         assert!(matches!(cli(&["setup", "--client", "cursor", "--npx", "--dry-run"]).command, Some(Commands::Setup { npx: true, dry_run: true, .. })));
         assert!(matches!(cli(&["agents", "--write", "AGENTS.md"]).command, Some(Commands::Agents { write: Some(_), .. })));
+        assert!(matches!(cli(&["impact", "src/a.ts", "src/b.ts", "--tests-only", "--depth", "2"]).command, Some(Commands::Impact { tests_only: true, depth: Some(2), .. })));
+        assert!(matches!(cli(&["impact", "--diff", "--base", "main", "--json"]).command, Some(Commands::Impact { diff: true, base: Some(_), json: true, .. })));
+        assert!(Cli::try_parse_from(["codearch", "impact", "--diff", "src/a.ts"]).is_err());
     }
 }

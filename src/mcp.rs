@@ -131,6 +131,7 @@ impl Server {
         match name {
             "importers" | "deps" => self.call_file_tool(id, name, args),
             "route_callers" => self.call_route_callers(id, args),
+            "impact" => self.call_impact(id, args),
             _ => error_reply(Some(id), -32602, &format!("Unknown tool: {name}")),
         }
     }
@@ -258,6 +259,72 @@ impl Server {
         let imports = self.load_imports(&dir, &repo).ok().map(|l| l.reverse);
         reply_outcome(id, query::answer_callers(&routes, imports.as_deref(), target, fresh))
     }
+
+    fn call_impact(&self, id: &serde_json::Value, args: &serde_json::Value) -> serde_json::Value {
+        let raw_paths: Option<Vec<String>> = match args.get("paths") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Array(arr)) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(s) = item.as_str().filter(|s| !s.trim().is_empty()) else {
+                        return tool_error(id, "impact 'paths' items must be non-empty strings");
+                    };
+                    out.push(s.to_string());
+                }
+                (!out.is_empty()).then_some(out)
+            }
+            _ => return tool_error(id, "impact 'paths' must be an array of file path strings"),
+        };
+        let base = args.get("base").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+        if raw_paths.is_some() && base.is_some() {
+            return tool_error(id, "impact takes either 'paths' or 'base', not both");
+        }
+        let depth = match args.get("depth") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Number(n)) => match n.as_u64().filter(|&d| d >= 1) {
+                Some(d) => Some(d as usize),
+                None => return tool_error(id, "impact 'depth' must be a positive integer (>= 1)"),
+            },
+            _ => return tool_error(id, "impact 'depth' must be a positive integer (>= 1)"),
+        };
+        let tests_only = match args.get("tests_only") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::Bool(b)) => *b,
+            _ => return tool_error(id, "impact 'tests_only' must be a boolean"),
+        };
+
+        let file_hint = raw_paths.as_ref().and_then(|v| v.first()).map(String::as_str);
+        let (repo, dir) = self.resolve_context(args, file_hint);
+        let changed = match raw_paths {
+            Some(paths) => {
+                let mut norm = Vec::with_capacity(paths.len());
+                for p in &paths {
+                    match query::normalize_target(&repo, p) {
+                        Ok(n) => norm.push(n),
+                        Err(e) => return tool_error(id, &e),
+                    }
+                }
+                norm
+            }
+            None => match crate::git::changed_files(&repo, base) {
+                Ok(paths) => paths,
+                Err(e) => return tool_error(id, &e),
+            },
+        };
+
+        let fresh = freshness::resolve(&repo, &dir, self.refresh);
+        let loaded = match self.load_imports(&dir, &repo) {
+            Ok(loaded) => loaded,
+            Err(e) => return tool_error(id, &missing_index_error(&e, &fresh)),
+        };
+        let routes = self.load_routes(&dir, &repo).ok();
+        let req = query::ImpactQuery {
+            changed: &changed,
+            depth,
+            tests_only,
+        };
+        reply_outcome(id, query::answer_impact(&loaded.reverse, routes.as_deref(), &req, fresh))
+    }
 }
 
 fn reply_outcome(id: &serde_json::Value, out: LookupOutcome) -> serde_json::Value {
@@ -324,6 +391,24 @@ fn tools_list() -> serde_json::Value {
                         {"required": ["view"]},
                         {"required": ["path"]}
                     ]
+                }
+            },
+            {
+                "name": "impact",
+                "description": "Returns the combined blast radius of changed files — affected source files, affected test files, and cross-language frontend route callers — from explicit paths or current git diff.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "paths": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional list of changed file paths (repo-relative or absolute). Defaults to git working-tree diff when omitted."
+                        },
+                        "base": {"type": "string", "description": "Optional git ref (e.g. 'main') to diff against instead of working-tree changes."},
+                        "depth": {"type": "integer", "minimum": 1, "description": "Deepest dependency hop to report."},
+                        "tests_only": {"type": "boolean", "description": "Return only affected test files."},
+                        "repo": repo_prop
+                    }
                 }
             }
         ]
@@ -529,11 +614,12 @@ mod tests {
         ]);
         assert_eq!(replies.len(), 8);
         assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
-        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 3);
+        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 4);
         assert_eq!(
             replies[1]["result"]["tools"][2]["inputSchema"]["oneOf"],
             serde_json::json!([{"required": ["view"]}, {"required": ["path"]}])
         );
+        assert_eq!(replies[1]["result"]["tools"][3]["name"], "impact");
         let mut hit: serde_json::Value = serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(hit.as_object_mut().unwrap().remove("freshness").unwrap()["state"], "unknown");
         assert_eq!(hit, serde_json::json!({"target": "src/a.ts", "importers": [{"path": "src/b.ts", "depth": 1}, {"path": "src/c.ts", "depth": 1}, {"path": "src/d.ts", "depth": 2}]}));
@@ -645,6 +731,36 @@ mod tests {
         ]);
         assert_eq!(replies[0]["result"]["protocolVersion"], "2025-11-25");
         assert!(replies[1]["result"]["supportedVersions"].as_array().unwrap().iter().any(|v| v == "2025-11-25"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn impact_tool_handles_paths_tests_only_and_validation() {
+        let (server, tmp) = fixture_server();
+        let state = server.dir.as_ref().unwrap();
+        std::fs::write(
+            state.join("imports.md"),
+            "# Imports — t (3 edges, 3 files, 100% res, 0 unres)\n\
+             src/a.ts ← src/b.ts\n\
+             src/b.ts ← src/b.test.ts\n\
+             ui/tag.service.ts ← ui/tag.spec.ts\n",
+        )
+        .unwrap();
+        let replies = session(&server, &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"impact","arguments":{"paths":["src/a.ts"]}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"impact","arguments":{"paths":["src/views.py"],"tests_only":true}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"impact","arguments":{"paths":["src/a.ts"],"base":"main"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"impact","arguments":{"paths":["src/a.ts"],"depth":0}}}"#,
+        ]);
+        let full: serde_json::Value = serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(full["affected_source"], serde_json::json!([{"path": "src/b.ts", "depth": 1}]));
+        assert_eq!(full["affected_tests"], serde_json::json!([{"path": "src/b.test.ts", "depth": 2}]));
+
+        let xlang_tests: serde_json::Value = serde_json::from_str(replies[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(xlang_tests.get("affected_source").is_none());
+        assert_eq!(xlang_tests["affected_tests"], serde_json::json!([{"path": "ui/tag.spec.ts", "depth": 2}]));
+        assert_eq!(replies[2]["result"]["isError"], true);
+        assert_eq!(replies[3]["result"]["isError"], true);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

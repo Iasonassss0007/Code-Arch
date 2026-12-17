@@ -1159,6 +1159,63 @@ proptest! {
             prop_assert_eq!(a, b);
         }
     }
+
+    // -------------------------------------------------------------------------
+    // 12. Multi-target impact invariants: termination, disjointness, depth cap
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn prop_impact_terminates_disjoint_and_respects_depth_cap(
+        n in 2usize..12,
+        edges in prop::collection::vec((0usize..12, 0usize..12), 0..24),
+        changed_idxs in prop::collection::vec(0usize..12, 1..4),
+        max_depth in prop::option::of(1usize..5),
+    ) {
+        let names: Vec<String> = (0..n)
+            .map(|i| {
+                if i % 3 == 0 {
+                    format!("src/f{i}.test.ts")
+                } else {
+                    format!("src/f{i}.ts")
+                }
+            })
+            .collect();
+        let mut idx: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (from_raw, to_raw) in edges {
+            idx.entry(names[to_raw % n].clone())
+                .or_default()
+                .push(names[from_raw % n].clone());
+        }
+        let changed: Vec<String> = changed_idxs.into_iter().map(|i| names[i % n].clone()).collect();
+        let report = query::compute_impact(&idx, None, &changed, max_depth);
+
+        let changed_set: HashSet<&str> = report.changed.iter().map(String::as_str).collect();
+        let mut seen_src: HashSet<&str> = HashSet::new();
+        for (p, d) in &report.affected_source {
+            prop_assert!(!changed_set.contains(p.as_str()));
+            prop_assert!(!codearch::inventory::is_test_path(p));
+            prop_assert!(*d >= 1);
+            if let Some(m) = max_depth {
+                prop_assert!(*d <= m);
+            }
+            prop_assert!(seen_src.insert(p.as_str()));
+        }
+        let mut seen_test: HashSet<&str> = HashSet::new();
+        for (p, d) in &report.affected_tests {
+            prop_assert!(codearch::inventory::is_test_path(p));
+            prop_assert!(!seen_src.contains(p.as_str()));
+            if let Some(m) = max_depth {
+                prop_assert!(*d <= m);
+            }
+            prop_assert!(seen_test.insert(p.as_str()));
+        }
+        // Directly changed test files always appear at depth 0.
+        for c in &report.changed {
+            if codearch::inventory::is_test_path(c) {
+                prop_assert!(report.affected_tests.iter().any(|(p, d)| p == c && *d == 0));
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

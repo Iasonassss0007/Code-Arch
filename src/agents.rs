@@ -21,11 +21,11 @@ pub fn block(has_routes: bool) -> String {
         START,
         "## Code lookups (codearch)",
         "",
-        "Prefer the `codearch` MCP tools (`importers`, `deps`, `route_callers`) when connected (`codearch mcp` refreshes automatically). CLI fallback:",
+        "Prefer the `codearch` MCP tools (`importers`, `deps`, `route_callers`, `impact`) when connected (`codearch mcp` refreshes automatically). CLI fallback:",
         "",
-        "- `codearch importers <file> [--depth N] [--json]`: every file that imports `<file>`, directly (depth 1) or \
-transitively, from a static import index. Run before changing a file to see what else is affected.",
-        "- `codearch deps <file> [--json]`: every first-party file imported by `<file>`.",
+        "- `codearch importers <file> [--depth N] [--json]`: files importing `<file>`, directly or transitively.",
+        "- `codearch deps <file> [--json]`: first-party files imported by `<file>`.",
+        "- `codearch impact [files... | --diff] [--tests-only] [--json]`: affected source, tests, and routes for changed files.",
     ];
     if has_routes {
         lines.push(

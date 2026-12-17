@@ -614,6 +614,207 @@ pub fn answer_callers(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImpactRoute {
+    pub view: String,
+    pub file: String,
+    pub routes: Vec<String>,
+    pub callers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImpactReport {
+    pub changed: Vec<String>,
+    pub affected_source: Vec<(String, usize)>,
+    pub affected_tests: Vec<(String, usize)>,
+    pub affected_routes: Vec<ImpactRoute>,
+}
+
+pub fn compute_impact(
+    index: &ImportMap,
+    routes: Option<&RouteMap>,
+    changed: &[String],
+    max_depth: Option<usize>,
+) -> ImpactReport {
+    let changed_set: BTreeSet<String> = changed.iter().filter(|s| !s.is_empty()).cloned().collect();
+    let changed_list: Vec<String> = changed_set.iter().cloned().collect();
+
+    let mut routes_by_file: BTreeMap<&str, Vec<(&str, &RouteEntry)>> = BTreeMap::new();
+    if let Some(rm) = routes {
+        for (view, entries) in rm {
+            for entry in entries {
+                routes_by_file.entry(entry.file.as_str()).or_default().push((view.as_str(), entry));
+            }
+        }
+    }
+
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    for c in &changed_list {
+        seen.insert(c.clone(), 0);
+        queue.push_back((c.clone(), 0));
+    }
+
+    let mut triggered_routes: BTreeMap<(String, String), ImpactRoute> = BTreeMap::new();
+
+    while let Some((node, depth)) = queue.pop_front() {
+        if seen.get(&node).is_some_and(|&best| depth > best) {
+            continue;
+        }
+        let can_step = max_depth.is_none_or(|m| depth < m);
+
+        if let Some(entries) = routes_by_file.get(node.as_str()) {
+            for &(view, entry) in entries {
+                triggered_routes.entry((view.to_string(), entry.file.clone())).or_insert_with(|| ImpactRoute {
+                    view: view.to_string(),
+                    file: entry.file.clone(),
+                    routes: entry.routes.clone(),
+                    callers: entry.callers.clone(),
+                });
+                if can_step {
+                    for caller in &entry.callers {
+                        if !changed_set.contains(caller) && seen.get(caller).is_none_or(|&d| depth + 1 < d) {
+                            seen.insert(caller.clone(), depth + 1);
+                            queue.push_back((caller.clone(), depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+
+        if can_step
+            && let Some(parents) = index.get(&node)
+        {
+            for p in parents {
+                if !changed_set.contains(p) && seen.get(p).is_none_or(|&d| depth + 1 < d) {
+                    seen.insert(p.clone(), depth + 1);
+                    queue.push_back((p.clone(), depth + 1));
+                }
+            }
+        }
+    }
+
+    let mut affected_source = Vec::new();
+    let mut affected_tests = Vec::new();
+    for (path, depth) in seen {
+        if crate::inventory::is_test_path(&path) {
+            affected_tests.push((path, depth));
+        } else if depth >= 1 && !changed_set.contains(&path) {
+            affected_source.push((path, depth));
+        }
+    }
+    affected_source.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
+    affected_tests.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
+    let affected_routes: Vec<ImpactRoute> = triggered_routes.into_values().collect();
+
+    ImpactReport {
+        changed: changed_list,
+        affected_source,
+        affected_tests,
+        affected_routes,
+    }
+}
+
+pub fn impact_text(report: &ImpactReport, tests_only: bool) -> String {
+    if tests_only {
+        return report.affected_tests.iter().map(|(p, _)| format!("{p}\n")).collect();
+    }
+    let mut out = String::new();
+    if !report.affected_source.is_empty() {
+        out.push_str("Source:\n");
+        for (p, d) in &report.affected_source {
+            out.push_str(&format!("  {d}  {p}\n"));
+        }
+    }
+    if !report.affected_tests.is_empty() {
+        out.push_str("Tests:\n");
+        for (p, d) in &report.affected_tests {
+            out.push_str(&format!("  {d}  {p}\n"));
+        }
+    }
+    if !report.affected_routes.is_empty() {
+        out.push_str("Routes:\n");
+        for r in &report.affected_routes {
+            out.push_str(&format!(
+                "  {}  {}  (routes: {})  -> {}\n",
+                r.view,
+                r.file,
+                r.routes.join(", "),
+                r.callers.join(", ")
+            ));
+        }
+    }
+    out
+}
+
+pub fn impact_json_with(report: &ImpactReport, tests_only: bool, fresh: &serde_json::Value) -> String {
+    let to_items = |rows: &[(String, usize)]| -> Vec<serde_json::Value> {
+        rows.iter().map(|(p, d)| serde_json::json!({"path": p, "depth": d})).collect()
+    };
+    let value = if tests_only {
+        serde_json::json!({
+            "changed": report.changed,
+            "affected_tests": to_items(&report.affected_tests),
+        })
+    } else {
+        let mut obj = serde_json::json!({
+            "changed": report.changed,
+            "affected_source": to_items(&report.affected_source),
+            "affected_tests": to_items(&report.affected_tests),
+        });
+        if !report.affected_routes.is_empty() {
+            let routes: Vec<serde_json::Value> = report
+                .affected_routes
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "view": r.view,
+                        "file": r.file,
+                        "routes": r.routes,
+                        "callers": r.callers,
+                    })
+                })
+                .collect();
+            obj["affected_routes"] = serde_json::json!(routes);
+        }
+        obj
+    };
+    with_freshness(value, Some(fresh))
+}
+
+pub struct ImpactQuery<'a> {
+    pub changed: &'a [String],
+    pub depth: Option<usize>,
+    pub tests_only: bool,
+}
+
+pub fn answer_impact(
+    index: &ImportMap,
+    routes: Option<&RouteMap>,
+    req: &ImpactQuery<'_>,
+    fresh: Freshness,
+) -> LookupOutcome {
+    let report = compute_impact(index, routes, req.changed, req.depth);
+    let fj = fresh.to_json();
+    let json = impact_json_with(&report, req.tests_only, &fj);
+    let empty = if req.tests_only {
+        report.affected_tests.is_empty()
+    } else {
+        report.affected_source.is_empty() && report.affected_tests.is_empty() && report.affected_routes.is_empty()
+    };
+    let miss = empty.then(|| {
+        let noun = if req.tests_only { "affected tests" } else { "affected files or tests" };
+        let tail = if fresh.is_stale() { ", or the index is stale" } else { "" };
+        if report.changed.is_empty() {
+            "no changed files detected".into()
+        } else {
+            format!("no {noun} for {} changed file(s){tail}", report.changed.len())
+        }
+    });
+    let text = if miss.is_some() { String::new() } else { impact_text(&report, req.tests_only) };
+    LookupOutcome { freshness: fresh, text, json, miss }
+}
+
 /// CLI helper: resolves freshness, reads `imports.md` and `analyzed_paths`, then answers.
 pub fn run_file_lookup(
     repo: &Path,
@@ -803,5 +1004,45 @@ mod tests {
         std::fs::write(tmp.join("other.ts"), "x").unwrap();
         assert!(normalize_target(&tmp.join("src"), tmp.join("other.ts").to_str().unwrap()).is_err());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn impact_bridges_cross_language_routes_tests_and_depth_cap() {
+        let imports = parse_imports(
+            "backend/db.py ← backend/views.py\n\
+             frontend/api.ts ← frontend/list.ts, frontend/api.test.ts\n\
+             frontend/list.ts ← frontend/list.spec.ts\n",
+        );
+        let routes = parse_routes("# Routes\nUsersView @ backend/views.py [api/users] ← frontend/api.ts\n");
+
+        let report = compute_impact(&imports, Some(&routes), &["backend/db.py".into()], None);
+        assert_eq!(
+            report.affected_source,
+            vec![
+                ("backend/views.py".into(), 1),
+                ("frontend/api.ts".into(), 2),
+                ("frontend/list.ts".into(), 3),
+            ]
+        );
+        assert_eq!(
+            report.affected_tests,
+            vec![
+                ("frontend/api.test.ts".into(), 3),
+                ("frontend/list.spec.ts".into(), 4),
+            ]
+        );
+        assert_eq!(report.affected_routes.len(), 1);
+        assert_eq!(report.affected_routes[0].view, "UsersView");
+
+        // Depth cap 2 stops at frontend/api.ts and excludes depth-3 tests.
+        let capped = compute_impact(&imports, Some(&routes), &["backend/db.py".into()], Some(2));
+        assert_eq!(capped.affected_source, vec![("backend/views.py".into(), 1), ("frontend/api.ts".into(), 2)]);
+        assert!(capped.affected_tests.is_empty());
+
+        // Directly edited test file appears at depth 0 in affected_tests and never in affected_source.
+        let edited_test = compute_impact(&imports, Some(&routes), &["frontend/api.test.ts".into()], None);
+        assert!(edited_test.affected_source.is_empty());
+        assert_eq!(edited_test.affected_tests, vec![("frontend/api.test.ts".into(), 0)]);
+        assert_eq!(impact_text(&report, true), "frontend/api.test.ts\nfrontend/list.spec.ts\n");
     }
 }

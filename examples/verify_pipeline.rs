@@ -283,6 +283,7 @@ fn verify_mcp_live() -> Result<McpCheck> {
     write_file(&repo.join("tsconfig.json"), r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#)?;
     write_file(&repo.join("src/auth.ts"), "export const auth = 1;\n")?;
     write_file(&repo.join("src/app.ts"), "import { auth } from '@/auth';\nexport const run = () => fetch('/api/login') && auth;\n")?;
+    write_file(&repo.join("src/app.test.ts"), "import { run } from '@/app';\nexport const ok = run();\n")?;
     write_file(&repo.join("backend/server.py"), "from flask import Flask\napp = Flask(__name__)\n@app.route('/api/login')\ndef login():\n    return 'ok'\n")?;
 
     let server = Server::auto(None, None).with_cache_base(cache.clone());
@@ -315,9 +316,17 @@ fn verify_mcp_live() -> Result<McpCheck> {
         &server,
         &json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"route_callers","arguments":{"path":"/api/login"}}}),
     )?)?;
+    let warm_impact = tool_payload(&mcp_roundtrip(
+        &server,
+        &json!({"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"impact","arguments":{"paths":["backend/server.py"]}}}),
+    )?)?;
     let warm_lookup_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
-    if warm_deps["freshness"].get("refreshed").is_some() || warm_callers["matches"].as_array().is_none_or(Vec::is_empty) {
-        bail!("unexpected warm MCP reply: deps={warm_deps}, callers={warm_callers}");
+    let impact_tests = warm_impact["affected_tests"].as_array().map_or(0, Vec::len);
+    if warm_deps["freshness"].get("refreshed").is_some()
+        || warm_callers["matches"].as_array().is_none_or(Vec::is_empty)
+        || impact_tests == 0
+    {
+        bail!("unexpected warm MCP reply: deps={warm_deps}, callers={warm_callers}, impact={warm_impact}");
     }
 
     // Mutate source mid-session and confirm automatic refresh picks up the new importer.
@@ -329,7 +338,7 @@ fn verify_mcp_live() -> Result<McpCheck> {
     )?)?;
     let mid_session_refresh_ms = t_ref.elapsed().as_secs_f64() * 1000.0;
     let imp_count = refreshed["importers"].as_array().map_or(0, Vec::len);
-    if imp_count != 2 || refreshed["freshness"]["refreshed"] != true {
+    if imp_count != 3 || refreshed["freshness"]["refreshed"] != true {
         bail!("mid-session refresh missed src/extra.ts: {refreshed}");
     }
 
@@ -346,7 +355,7 @@ fn verify_mcp_live() -> Result<McpCheck> {
                 &s,
                 &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"importers","arguments":{"path":"src/auth.ts"}}}),
             )?)?;
-            if ans["freshness"]["state"] != "fresh" || ans["importers"].as_array().map_or(0, Vec::len) != 3 {
+            if ans["freshness"]["state"] != "fresh" || ans["importers"].as_array().map_or(0, Vec::len) != 4 {
                 bail!("concurrent MCP client saw inconsistent answer: {ans}");
             }
             Ok(())
@@ -384,7 +393,7 @@ fn verify_mcp_live() -> Result<McpCheck> {
             .filter(|l| !l.trim().is_empty())
             .map(serde_json::from_str)
             .collect::<std::result::Result<_, _>>()?;
-        if lines.len() != 2 || tool_payload(&lines[1])?["importers"].as_array().map_or(0, Vec::len) != 3 {
+        if lines.len() != 2 || tool_payload(&lines[1])?["importers"].as_array().map_or(0, Vec::len) != 4 {
             bail!("unexpected binary stdio MCP output: {lines:?}");
         }
         true
