@@ -209,7 +209,7 @@ fn lexical_rel(rel: &str) -> Option<String> {
 
 pub fn index_text(dir: &Path, file: &str, repo: &str) -> Result<String, String> {
     std::fs::read_to_string(dir.join(file)).map_err(|_| {
-        format!("no .codearch/{file} under {}; run codearch {repo} first", dir.display())
+        format!("no .codearch/{file} under {}; pass --refresh or run codearch {repo} first", dir.display())
     })
 }
 
@@ -1044,5 +1044,8 @@ mod tests {
         assert!(edited_test.affected_source.is_empty());
         assert_eq!(edited_test.affected_tests, vec![("frontend/api.test.ts".into(), 0)]);
         assert_eq!(impact_text(&report, true), "frontend/api.test.ts\nfrontend/list.spec.ts\n");
+
+        let missing = index_text(Path::new("nonexistent-codearch-dir"), "imports.md", ".").unwrap_err();
+        assert!(missing.contains("pass --refresh or run codearch . first"), "unexpected error: {missing}");
     }
 }

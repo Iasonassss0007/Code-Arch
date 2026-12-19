@@ -32,6 +32,8 @@ struct Cli {
     codearch_dir: Option<PathBuf>,
     #[arg(long)]
     unresolved: bool,
+    #[arg(long, hide = true)]
+    refresh: bool,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -130,6 +132,7 @@ fn main() -> Result<()> {
     if let Some(command) = &cli.command {
         std::process::exit(run_command(command));
     }
+    let _ = cli.refresh;
     let opts = Options {
         root: cli.path,
         out: cli.out,
@@ -461,6 +464,7 @@ mod tests {
         assert_eq!(cli(&["src"]).path, PathBuf::from("src"));
         assert!(cli(&["--map", "--budget", "100", "."]).map);
         assert!(cli(&["--unresolved", "."]).unresolved && !cli(&["."]).unresolved);
+        assert!(cli(&["--refresh", "."]).command.is_none() && cli(&[".", "--refresh"]).command.is_none());
         assert!(Cli::try_parse_from(["codearch", "-u", "."]).is_err());
         for args in [vec!["codearch", "--budget", "100", "."], vec!["codearch", "--no-git", "."], vec!["codearch", "--out", "m.md", "."]] {
             assert!(Cli::try_parse_from(&args).err().unwrap().to_string().contains("--map"));
