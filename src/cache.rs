@@ -52,7 +52,10 @@ use std::path::Path;
 /// (Express, Hono, Fastify, NestJS) plus Next.js file-system routes.
 /// v14: `FileParse` gains import/re-export symbol bindings and `default_export`,
 /// and `cache/symbols.json` stores resolved symbol edges for symbol-level importers.
-pub const FORMAT: u32 = 14;
+/// v15: `FileParse` gains `type_only_specs`, `Route` gains HTTP `method`,
+/// `FileParse` gains structured frontend HTTP calls and Python constant prefixes,
+/// and `cache/symbols.json` stores `type_only_edges` for runtime cycle filtering.
+pub const FORMAT: u32 = 15;
 
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StoredFile {
@@ -151,6 +154,9 @@ pub struct SymbolIndex {
     pub default_exports: BTreeMap<String, String>,
     #[serde(default)]
     pub incoming: BTreeMap<String, Vec<SymbolEdge>>,
+    /// Forward edges (`from -> [to]`) that exist ONLY via TypeScript `import type` / `export type`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub type_only_edges: BTreeMap<String, Vec<String>>,
 }
 
 impl SymbolIndex {

@@ -42,13 +42,14 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// List direct and transitive importers of a file or exported symbol (barrel-aware)
     Importers {
         file: String,
-        #[arg(long)]
+        #[arg(long, help = "Trace only importers of this exported symbol (follows barrels and aliases)")]
         symbol: Option<String>,
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help = "Maximum hop depth to traverse")]
         depth: Option<u64>,
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help = "Maximum number of results to return")]
         limit: Option<u64>,
         #[arg(long)]
         json: bool,
@@ -59,9 +60,10 @@ enum Commands {
         #[arg(long)]
         codearch_dir: Option<PathBuf>,
     },
+    /// List first-party files imported by a file
     Deps {
         file: String,
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help = "Maximum number of results to return")]
         limit: Option<u64>,
         #[arg(long)]
         json: bool,
@@ -72,12 +74,13 @@ enum Commands {
         #[arg(long)]
         codearch_dir: Option<PathBuf>,
     },
+    /// Find frontend files calling a backend route (by handler name or --path)
     Callers {
         #[arg(required_unless_present = "path")]
         view: Option<String>,
-        #[arg(long, conflicts_with = "view")]
+        #[arg(long, conflicts_with = "view", help = "Route URL path to look up instead of a view name")]
         path: Option<String>,
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help = "Maximum number of route matches to return")]
         limit: Option<u64>,
         #[arg(long)]
         json: bool,
@@ -88,17 +91,18 @@ enum Commands {
         #[arg(long)]
         codearch_dir: Option<PathBuf>,
     },
+    /// Compute blast radius (affected source, tests, routes) for files or git diff
     Impact {
         files: Vec<String>,
-        #[arg(long, conflicts_with = "files")]
+        #[arg(long, conflicts_with = "files", help = "Read changed files from git working-tree diff")]
         diff: bool,
-        #[arg(long, conflicts_with = "files")]
+        #[arg(long, conflicts_with = "files", help = "Diff against this git ref (e.g. main)")]
         base: Option<String>,
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help = "Maximum hop depth to traverse")]
         depth: Option<u64>,
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help = "Maximum entries per result list")]
         limit: Option<u64>,
-        #[arg(long)]
+        #[arg(long, help = "Output only affected test files")]
         tests_only: bool,
         #[arg(long)]
         json: bool,
@@ -109,9 +113,12 @@ enum Commands {
         #[arg(long)]
         codearch_dir: Option<PathBuf>,
     },
+    /// Detect circular import chains across the repo or involving a file (excludes TS type-only imports by default)
     Cycles {
         file: Option<String>,
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        #[arg(long, help = "Include TypeScript import/export type-only edges in cycle detection")]
+        include_types: bool,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help = "Maximum number of cycles to return")]
         limit: Option<u64>,
         #[arg(long)]
         json: bool,
@@ -122,10 +129,13 @@ enum Commands {
         #[arg(long)]
         codearch_dir: Option<PathBuf>,
     },
+    /// Verify .codearch.toml architecture boundary deny rules and cycle limits
     Check {
-        #[arg(long)]
+        #[arg(long, help = "Path to .codearch.toml (defaults to <repo>/.codearch.toml)")]
         config: Option<PathBuf>,
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        #[arg(long, help = "Include TypeScript import/export type-only edges when checking max_cycles")]
+        include_types: bool,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help = "Maximum violations/cycles to print")]
         limit: Option<u64>,
         #[arg(long)]
         json: bool,
@@ -136,6 +146,7 @@ enum Commands {
         #[arg(long)]
         codearch_dir: Option<PathBuf>,
     },
+    /// Start the stdio MCP server for AI coding agents
     Mcp {
         #[arg(long, conflicts_with = "no_refresh")]
         refresh: bool,
@@ -146,6 +157,7 @@ enum Commands {
         #[arg(long)]
         codearch_dir: Option<PathBuf>,
     },
+    /// Auto-configure codearch MCP in installed AI coding clients
     Setup {
         #[arg(long = "client")]
         clients: Vec<String>,
@@ -156,6 +168,7 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Print or merge the codearch instruction block into AGENTS.md / CLAUDE.md
     Agents {
         #[arg(long)]
         write: Option<PathBuf>,
@@ -296,13 +309,13 @@ fn print_index_report(r: &codearch::RunReport, opts: &Options) {
 }
 
 fn emit_outcome(out: LookupOutcome, json: bool) -> i32 {
-    if let Some(reason) = out.miss {
+    if let Some(reason) = &out.miss {
         eprintln!("{reason}");
         eprintln!("{}", out.freshness.summary_line());
         if json {
-            println!("{}", out.json);
+            println!("{}", query::outcome_json(&out));
         }
-        return 0;
+        return if out.not_in_index { 1 } else { 0 };
     }
     if json {
         println!("{}", out.json);
@@ -423,7 +436,7 @@ fn run_command(command: &Commands) -> i32 {
             };
             emit_outcome(query::answer_impact(&imports, routes.as_ref(), &req, fresh), *json)
         }
-        Commands::Cycles { file, limit, json, refresh, repo, codearch_dir } => {
+        Commands::Cycles { file, include_types, limit, json, refresh, repo, codearch_dir } => {
             let (repo, dir) = repo_and_dir(repo, codearch_dir);
             let target = match file.as_deref() {
                 Some(f) => match query::normalize_target(&repo, f) {
@@ -445,12 +458,19 @@ fn run_command(command: &Commands) -> i32 {
                 }
             };
             let forward = query::forward_index(&query::parse_imports(&text));
+            let graph = if *include_types {
+                forward
+            } else if let Some(sym) = codearch::cache::SymbolIndex::load(&dir) {
+                codearch::check::strip_type_only_edges(&forward, &sym.type_only_edges)
+            } else {
+                forward
+            };
             emit_outcome(
-                codearch::check::answer_cycles(&forward, target.as_deref(), limit.map(|l| l as usize), fresh),
+                codearch::check::answer_cycles(&graph, target.as_deref(), limit.map(|l| l as usize), fresh),
                 *json,
             )
         }
-        Commands::Check { config, limit, json, refresh, repo, codearch_dir } => {
+        Commands::Check { config, include_types, limit, json, refresh, repo, codearch_dir } => {
             let (repo, dir) = repo_and_dir(repo, codearch_dir);
             let cfg = match codearch::check::load_config(&repo, config.as_deref()) {
                 Ok(c) => c,
@@ -469,7 +489,14 @@ fn run_command(command: &Commands) -> i32 {
                 }
             };
             let forward = query::forward_index(&query::parse_imports(&text));
-            let report = codearch::check::evaluate(&forward, &cfg);
+            let cycle_graph = if *include_types {
+                forward.clone()
+            } else if let Some(sym) = codearch::cache::SymbolIndex::load(&dir) {
+                codearch::check::strip_type_only_edges(&forward, &sym.type_only_edges)
+            } else {
+                forward.clone()
+            };
+            let report = codearch::check::evaluate_with_cycle_graph(&forward, &cycle_graph, &cfg);
             let cap = limit.map(|l| l as usize);
             if *json {
                 println!("{}", codearch::check::check_json_limited(&report, cap, &fresh));

@@ -137,12 +137,20 @@ pub fn route_join_with_imports(inv: &Inventory, parsed: &[FileParse], import_edg
     }
     owner.values_mut().for_each(|v| { v.sort_unstable(); v.dedup(); });
 
+    let mut rev_imports: HashMap<FileId, Vec<FileId>> = HashMap::new();
+    for &(from, to) in import_edges {
+        if from != to {
+            rev_imports.entry(to).or_default().push(from);
+        }
+    }
+    let non_test_ts: HashSet<FileId> = ts.iter().map(|p| p.file).collect();
+    let parsed_by_file: HashMap<FileId, &FileParse> = ts.iter().map(|p| (p.file, *p)).collect();
+
     let mut http: HashSet<FileId> = ts.iter().filter(|p| p.http).map(|p| p.file).collect();
     let wrappers: HashSet<FileId> = ts.iter().filter(|p| p.http && is_http_wrapper(&inv.get(p.file).rel, p)).map(|p| p.file).collect();
     if !wrappers.is_empty() {
-        let non_test: HashSet<FileId> = ts.iter().map(|p| p.file).collect();
         for &(from, to) in import_edges {
-            if wrappers.contains(&to) && non_test.contains(&from) {
+            if wrappers.contains(&to) && non_test_ts.contains(&from) {
                 http.insert(from);
             }
         }
@@ -164,14 +172,21 @@ pub fn route_join_with_imports(inv: &Inventory, parsed: &[FileParse], import_edg
         file: FileId,
         segs: HashSet<&'a str>,
         seqs: Vec<Vec<&'a str>>,
+        calls: &'a [crate::parse::FrontendCall],
+        is_multi_sdk: bool,
     }
     let callers: Vec<CallerEvidence<'_>> = ts
         .iter()
         .filter(|p| http.contains(&p.file))
-        .map(|p| CallerEvidence {
-            file: p.file,
-            segs: p.url_segments.iter().map(String::as_str).collect(),
-            seqs: p.url_segment_seqs.iter().map(|s| s.iter().map(String::as_str).collect()).collect(),
+        .map(|p| {
+            let distinct_handlers: HashSet<&str> = p.frontend_calls.iter().filter_map(|c| c.handler.as_deref()).collect();
+            CallerEvidence {
+                file: p.file,
+                segs: p.url_segments.iter().map(String::as_str).collect(),
+                seqs: p.url_segment_seqs.iter().map(|s| s.iter().map(String::as_str).collect()).collect(),
+                calls: &p.frontend_calls,
+                is_multi_sdk: is_sdk_file(&inv.get(p.file).rel, p, distinct_handlers.len()),
+            }
         })
         .collect();
 
@@ -187,6 +202,7 @@ pub fn route_join_with_imports(inv: &Inventory, parsed: &[FileParse], import_edg
             continue;
         }
         let key: Vec<&str> = key_owned.iter().map(String::as_str).collect();
+        let core_key = strip_api_version_prefix(&r.segments);
         let view_file = if inv.get(route_file).language.is_python() {
             match py_defs.get(r.view.as_str()).map(Vec::as_slice) {
                 Some([only]) => *only,
@@ -200,11 +216,68 @@ pub fn route_join_with_imports(inv: &Inventory, parsed: &[FileParse], import_edg
                 _ => route_file,
             }
         };
+        let route_label = if r.segments.len() > key_owned.len() && is_api_version_prefix(&r.segments) {
+            r.segments.join("/")
+        } else {
+            key.join("/")
+        };
         let entry = links.entry((r.view.clone(), view_file)).or_default();
-        entry.0.push(key.join("/"));
+        entry.0.push(route_label);
         for caller in &callers {
             if caller.file == route_file || caller.file == view_file {
                 continue;
+            }
+            if !caller.calls.is_empty() {
+                let mut matched_handlers: Vec<&str> = Vec::new();
+                let mut direct_structured_hit = false;
+                let mut saw_path_with_other_method = false;
+                for fc in caller.calls {
+                    let fc_core = strip_api_version_prefix(&fc.segments);
+                    let path_matches = (key.iter().all(|k| fc.segments.iter().any(|s| s == k))
+                        || (!core_key.is_empty() && core_key == fc_core))
+                        && !shadowed_single(&key, &fc.segments, &all_keys);
+                    if !path_matches {
+                        continue;
+                    }
+                    let method_ok = match (&r.method, &fc.method) {
+                        (Some(rm), Some(fm)) => rm == fm,
+                        _ => true,
+                    };
+                    if method_ok {
+                        direct_structured_hit = true;
+                        if let Some(h) = fc.handler.as_deref() {
+                            matched_handlers.push(h);
+                        }
+                    } else {
+                        saw_path_with_other_method = true;
+                    }
+                }
+                if direct_structured_hit {
+                    if caller.is_multi_sdk && !matched_handlers.is_empty() {
+                        let sdk_consumers = find_sdk_consumers(
+                            caller.file,
+                            &matched_handlers,
+                            &rev_imports,
+                            &non_test_ts,
+                            &parsed_by_file,
+                        );
+                        if !sdk_consumers.is_empty() {
+                            for c in sdk_consumers {
+                                if c != route_file && c != view_file {
+                                    entry.1.push(c);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    entry.1.push(caller.file);
+                    continue;
+                }
+                // File has structured HTTP calls to this route path with a different HTTP verb: do not
+                // fall back to method-blind string matching.
+                if saw_path_with_other_method || caller.is_multi_sdk {
+                    continue;
+                }
             }
             if key.iter().all(|k| caller.segs.contains(k)) && !shadowed(&key, &caller.seqs, &all_keys) {
                 entry.1.push(caller.file);
@@ -227,8 +300,24 @@ pub fn route_join_with_imports(inv: &Inventory, parsed: &[FileParse], import_edg
     out
 }
 
+fn is_sdk_file(rel: &str, parsed: &FileParse, distinct_handlers: usize) -> bool {
+    if distinct_handlers < 2 || !parsed.extends.is_empty() {
+        return false;
+    }
+    if parsed.frontend_calls.iter().any(|c| c.sdk_style) {
+        return true;
+    }
+    let low = rel.to_ascii_lowercase();
+    low.contains(".gen.")
+        || low.contains("sdk")
+        || low.contains("openapi")
+        || low.contains("generated")
+        || low.contains("/client/")
+        || low.starts_with("client/")
+}
+
 fn is_http_wrapper(rel: &str, parsed: &FileParse) -> bool {
-    if !parsed.urls.is_empty() {
+    if !parsed.urls.is_empty() || !parsed.frontend_calls.is_empty() {
         return false;
     }
     if parsed.url_segments.len() <= 2 {
@@ -236,6 +325,68 @@ fn is_http_wrapper(rel: &str, parsed: &FileParse) -> bool {
     }
     let stem = rel.rsplit('/').next().unwrap_or(rel).split('.').next().unwrap_or("").to_ascii_lowercase();
     matches!(stem.as_str(), "api" | "http" | "client" | "request" | "fetch" | "axios" | "apiclient" | "httpclient")
+}
+
+fn is_api_version_seg(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    low == "api"
+        || (low.starts_with('v') && low.len() >= 2 && low[1..].bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_api_version_prefix(segs: &[String]) -> bool {
+    segs.first().is_some_and(|s| is_api_version_seg(s))
+}
+
+fn strip_api_version_prefix(segs: &[String]) -> &[String] {
+    let mut i = 0;
+    while i < segs.len() && is_api_version_seg(&segs[i]) {
+        i += 1;
+    }
+    &segs[i..]
+}
+
+fn shadowed_single(key: &[&str], segs: &[String], all_keys: &HashSet<Vec<String>>) -> bool {
+    all_keys.iter().any(|k2| {
+        k2.len() > key.len()
+            && k2.iter().zip(key).all(|(x, k)| x == k)
+            && k2.iter().all(|x| segs.iter().any(|s| s == x))
+    })
+}
+
+fn find_sdk_consumers(
+    sdk_file: FileId,
+    handlers: &[&str],
+    rev_imports: &HashMap<FileId, Vec<FileId>>,
+    non_test_ts: &HashSet<FileId>,
+    parsed_by_file: &HashMap<FileId, &FileParse>,
+) -> Vec<FileId> {
+    let mut candidates: Vec<FileId> = Vec::new();
+    let mut seen: HashSet<FileId> = HashSet::new();
+    seen.insert(sdk_file);
+    // Direct importers of the SDK file + 1-hop barrel importers (e.g. `src/client/index.ts` -> `items.tsx`).
+    if let Some(direct) = rev_imports.get(&sdk_file) {
+        for &imp in direct {
+            if seen.insert(imp) && non_test_ts.contains(&imp) {
+                candidates.push(imp);
+                if let Some(hop2) = rev_imports.get(&imp) {
+                    for &imp2 in hop2 {
+                        if seen.insert(imp2) && non_test_ts.contains(&imp2) {
+                            candidates.push(imp2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut matched = Vec::new();
+    for c in candidates {
+        if let Some(p) = parsed_by_file.get(&c)
+            && handlers.iter().any(|h| p.called_names.binary_search_by(|n| n.as_str().cmp(h)).is_ok())
+        {
+            matched.push(c);
+        }
+    }
+    matched
 }
 
 fn shadowed(key: &[&str], seqs: &[Vec<&str>], all_keys: &HashSet<Vec<String>>) -> bool {

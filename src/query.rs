@@ -30,6 +30,40 @@ pub struct LookupOutcome {
     pub text: String,
     pub json: String,
     pub miss: Option<String>,
+    /// True when the requested target path does not exist in the index at all (distinct from an indexed file with 0 hits).
+    pub not_in_index: bool,
+}
+
+/// Render a `LookupOutcome` as self-describing JSON for CLI `--json` and MCP,
+/// embedding `"error"` + `"in_index": false` for unknown paths and `"message"` for empty hits.
+pub fn outcome_json(out: &LookupOutcome) -> String {
+    let Some(reason) = &out.miss else {
+        return out.json.clone();
+    };
+    match serde_json::from_str::<serde_json::Value>(&out.json) {
+        Ok(mut val) => {
+            if let Some(obj) = val.as_object_mut() {
+                if out.not_in_index {
+                    obj.insert("error".into(), serde_json::json!(reason));
+                    obj.insert("in_index".into(), serde_json::json!(false));
+                } else {
+                    obj.insert("message".into(), serde_json::json!(reason));
+                }
+            }
+            val.to_string()
+        }
+        Err(_) => {
+            let mut obj = serde_json::Map::new();
+            if out.not_in_index {
+                obj.insert("error".into(), serde_json::json!(reason));
+                obj.insert("in_index".into(), serde_json::json!(false));
+            } else {
+                obj.insert("message".into(), serde_json::json!(reason));
+            }
+            obj.insert("freshness".into(), out.freshness.to_json());
+            serde_json::Value::Object(obj).to_string()
+        }
+    }
 }
 
 pub fn file_sig(path: &Path) -> Option<FileSig> {
@@ -453,6 +487,21 @@ pub fn normalize_route_path(path: &str) -> String {
     path.trim().trim_matches('/').to_string()
 }
 
+fn strip_api_prefix_segs(segs: &[String]) -> &[String] {
+    let mut i = 0;
+    while i < segs.len() {
+        let low = segs[i].to_ascii_lowercase();
+        let is_ver = low == "api"
+            || (low.starts_with('v') && low.len() >= 2 && low[1..].bytes().all(|b| b.is_ascii_digit()));
+        if is_ver {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    &segs[i..]
+}
+
 pub fn callers_for_path(index: &RouteMap, path: &str) -> Vec<(String, RouteEntry)> {
     let want = normalize_route_path(path);
     let find_matching = |needle: &str| -> Vec<(String, RouteEntry)> {
@@ -479,7 +528,30 @@ pub fn callers_for_path(index: &RouteMap, path: &str) -> Vec<(String, RouteEntry
         return joined;
     }
     if segs.len() > 1 {
-        return find_matching(&segs[1..].join("/"));
+        let drop1 = find_matching(&segs[1..].join("/"));
+        if !drop1.is_empty() {
+            return drop1;
+        }
+    }
+    // Strip leading API/version prefixes (`api/v1/`, `v2/`, etc.) on both sides so
+    // `callers --path /api/v1/items/` still finds routes even when a runtime prefix wasn't stitched.
+    let want_core = strip_api_prefix_segs(&segs);
+    if !want_core.is_empty() {
+        let mut hits = Vec::new();
+        for (view, entries) in index {
+            for entry in entries {
+                let matched = entry.routes.iter().any(|r| {
+                    let r_segs = crate::parse::route_segments(r);
+                    strip_api_prefix_segs(&r_segs) == want_core
+                });
+                if matched {
+                    hits.push((view.clone(), entry.clone()));
+                }
+            }
+        }
+        if !hits.is_empty() {
+            return hits;
+        }
     }
     Vec::new()
 }
@@ -666,12 +738,13 @@ pub fn answer_importers_limited(
     } else {
         importers_json_with(target, &hits, &fj)
     };
+    let not_in_index = total == 0 && !path_in_index(index, target) && !analyzed.contains(target);
     let miss = (total == 0).then(|| importers_miss_with(index, analyzed, target, fresh.is_stale()));
     let mut text = if miss.is_some() { String::new() } else { importers_text(&hits) };
     if truncated {
         text.push_str(&format!("... and {} more ({total} total)\n", total - hits.len()));
     }
-    LookupOutcome { freshness: fresh, text, json, miss }
+    LookupOutcome { freshness: fresh, text, json, miss, not_in_index }
 }
 
 pub struct SymbolImportersInput<'a> {
@@ -703,8 +776,9 @@ pub fn answer_symbol_importers(input: &SymbolImportersInput<'_>, fresh: Freshnes
         payload["truncated"] = serde_json::json!(true);
     }
     let json = with_freshness(payload, Some(&fj));
+    let not_in_index = total == 0 && !path_in_index(input.index, input.target) && !input.analyzed.contains(input.target);
     let miss = (total == 0).then(|| {
-        if !path_in_index(input.index, input.target) && !input.analyzed.contains(input.target) {
+        if not_in_index {
             not_in_index_with(input.index, input.analyzed, input.target)
         } else {
             let tail = if fresh.is_stale() { ", or the index is stale" } else { "" };
@@ -735,7 +809,7 @@ pub fn answer_symbol_importers(input: &SymbolImportersInput<'_>, fresh: Freshnes
     if truncated {
         text.push_str(&format!("... and {} more ({total} total)\n", total - hits.len()));
     }
-    LookupOutcome { freshness: fresh, text, json, miss }
+    LookupOutcome { freshness: fresh, text, json, miss, not_in_index }
 }
 
 pub fn answer_deps(
@@ -773,12 +847,13 @@ pub fn answer_deps_limited(
     } else {
         deps_json_with(target, &hits, &fj)
     };
+    let not_in_index = total == 0 && !path_in_index(index, target) && !analyzed.contains(target);
     let miss = (total == 0).then(|| deps_miss_with(index, analyzed, target));
     let mut text = if miss.is_some() { String::new() } else { deps_text(&hits) };
     if truncated {
         text.push_str(&format!("... and {} more ({total} total)\n", total - hits.len()));
     }
-    LookupOutcome { freshness: fresh, text, json, miss }
+    LookupOutcome { freshness: fresh, text, json, miss, not_in_index }
 }
 
 pub fn answer_callers(
@@ -825,7 +900,7 @@ pub fn answer_callers_limited(
             if truncated {
                 text.push_str(&format!("... and {} more ({total} total)\n", total - matches.len()));
             }
-            LookupOutcome { freshness: fresh, text, json, miss }
+            LookupOutcome { freshness: fresh, text, json, miss, not_in_index: false }
         }
         CallersTarget::View(view) => {
             let mut matches = routes.get(view).cloned().unwrap_or_default();
@@ -852,7 +927,7 @@ pub fn answer_callers_limited(
             if truncated {
                 text.push_str(&format!("... and {} more ({total} total)\n", total - matches.len()));
             }
-            LookupOutcome { freshness: fresh, text, json, miss }
+            LookupOutcome { freshness: fresh, text, json, miss, not_in_index: false }
         }
     }
 }
@@ -1116,7 +1191,7 @@ pub fn answer_impact(
         }
         out
     };
-    LookupOutcome { freshness: fresh, text, json, miss }
+    LookupOutcome { freshness: fresh, text, json, miss, not_in_index: false }
 }
 
 pub struct ImportersQuery<'a> {
@@ -1513,7 +1588,7 @@ mod tests {
             vec![SymbolEdge { from: "src/Page.tsx".into(), imported: "Btn".into(), exported: None }],
         );
 
-        let symbols = SymbolIndex { version: crate::cache::FORMAT, default_exports, incoming };
+        let symbols = SymbolIndex { version: crate::cache::FORMAT, default_exports, incoming, type_only_edges: BTreeMap::new() };
 
         let hits = symbol_importers(&symbols, "src/auth/token.ts", "signToken", None);
         assert_eq!(

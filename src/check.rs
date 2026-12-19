@@ -310,7 +310,7 @@ pub fn answer_cycles(
     if truncated {
         text.push_str(&format!("... and {} more ({total} total)\n", total - cycles.len()));
     }
-    LookupOutcome { freshness: fresh, text, json, miss }
+    LookupOutcome { freshness: fresh, text, json, miss, not_in_index: false }
 }
 
 /// Glob matcher for forward-slash repo-relative paths.
@@ -379,8 +379,31 @@ fn match_single_segment(pat: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Return a copy of `forward` with TypeScript type-only edges removed so cycle checks
+/// report only runtime circular dependencies by default.
+pub fn strip_type_only_edges(forward: &ImportMap, type_only: &BTreeMap<String, Vec<String>>) -> ImportMap {
+    if type_only.is_empty() {
+        return forward.clone();
+    }
+    forward
+        .iter()
+        .map(|(from, deps)| {
+            let filtered = match type_only.get(from) {
+                Some(skip) => deps.iter().filter(|d| !skip.contains(d)).cloned().collect(),
+                None => deps.clone(),
+            };
+            (from.clone(), filtered)
+        })
+        .collect()
+}
+
 /// Evaluate `.codearch.toml` boundary rules and `max_cycles` against `forward` (`from -> [deps]`).
 pub fn evaluate(forward: &ImportMap, cfg: &CheckConfig) -> CheckReport {
+    evaluate_with_cycle_graph(forward, forward, cfg)
+}
+
+/// Evaluate boundary rules on `forward` and `max_cycles` on `cycle_graph` (which may exclude type-only edges).
+pub fn evaluate_with_cycle_graph(forward: &ImportMap, cycle_graph: &ImportMap, cfg: &CheckConfig) -> CheckReport {
     let mut violations = Vec::new();
     for (from, deps) in forward {
         for to in deps {
@@ -401,7 +424,7 @@ pub fn evaluate(forward: &ImportMap, cfg: &CheckConfig) -> CheckReport {
         (&a.from, &a.to, &a.rule_from, &a.rule_to).cmp(&(&b.from, &b.to, &b.rule_from, &b.rule_to))
     });
     let cycles = if cfg.max_cycles.is_some() {
-        find_cycles(forward, None)
+        find_cycles(cycle_graph, None)
     } else {
         Vec::new()
     };

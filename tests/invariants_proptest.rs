@@ -207,6 +207,7 @@ proptest! {
                 routes: vec![Route {
                     segments: vec![format!("leaf{i}")],
                     view: format!("View{i}"),
+                    method: None,
                 }],
                 ..Default::default()
             })
@@ -638,6 +639,7 @@ proptest! {
                 routes: vec![Route {
                     segments: vec!["api".into(), "items".into()],
                     view: "ItemView".into(),
+                    method: None,
                 }],
                 ..Default::default()
             },
@@ -1366,6 +1368,7 @@ proptest! {
             version: codearch::cache::FORMAT,
             default_exports: BTreeMap::new(),
             incoming,
+            type_only_edges: BTreeMap::new(),
         };
         let target = &files[target_idx % n];
         let sym = names[sym_idx % 3];

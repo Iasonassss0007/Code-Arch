@@ -233,7 +233,7 @@ fn mono_importers_of_an_unknown_path_says_not_in_the_index() {
     let scratch = copy_fixture("mono");
     index(&scratch.path);
     let out = query(&scratch.path, &["importers", "no/such/file.ts", "--json"]);
-    assert_eq!(out.status.code(), Some(0), "unknown importers exit");
+    assert_eq!(out.status.code(), Some(1), "unknown importers exit");
     let stderr = stderr_text(&out);
     assert!(
         stderr.contains("'no/such/file.ts' is not in the index"),
@@ -241,6 +241,11 @@ fn mono_importers_of_an_unknown_path_says_not_in_the_index() {
     );
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).expect("unknown importers json");
     assert_eq!(value["importers"], serde_json::json!([]), "unknown importers json");
+    assert_eq!(value["in_index"], false, "unknown importers in_index flag");
+    assert!(
+        value["error"].as_str().is_some_and(|e| e.contains("'no/such/file.ts' is not in the index")),
+        "unknown importers json error: {value}"
+    );
 }
 
 #[test]
@@ -1106,4 +1111,161 @@ fn root_index_json_is_machine_parseable_and_deps_limit_truncates() {
     assert_eq!(deps_val["deps"].as_array().expect("deps array").len(), 1);
     assert_eq!(deps_val["total"], 2);
     assert_eq!(deps_val["truncated"], true);
+}
+
+#[test]
+fn fastapi_openapi_sdk_methods_querykey_and_runtime_prefix() {
+    let scratch = Scratch::new("fastapi-openapi");
+    // Mirrors the official FastAPI + React full-stack template:
+    // runtime prefix constant, 2-hop router mount, same-path CRUD verbs, hey-api SDK barrel, and React Query queryKey.
+    write_file(
+        &scratch.path.join("backend/app/core/config.py"),
+        "class Settings:\n    API_V1_STR: str = '/api/v1'\nsettings = Settings()\n",
+    );
+    write_file(
+        &scratch.path.join("backend/app/api/routes/items.py"),
+        "from fastapi import APIRouter\n\
+         router = APIRouter(prefix='/items', tags=['items'])\n\
+         @router.get('/')\n\
+         def read_items():\n    return []\n\
+         @router.post('/')\n\
+         def create_item():\n    return {}\n\
+         @router.put('/{id}')\n\
+         def update_item():\n    return {}\n\
+         @router.delete('/{id}')\n\
+         def delete_item():\n    return {}\n",
+    );
+    write_file(
+        &scratch.path.join("backend/app/api/main.py"),
+        "from fastapi import APIRouter\n\
+         from app.api.routes import items\n\
+         api_router = APIRouter()\n\
+         api_router.include_router(items.router)\n",
+    );
+    write_file(
+        &scratch.path.join("backend/app/main.py"),
+        "from fastapi import FastAPI\n\
+         from app.api.main import api_router\n\
+         from app.core.config import settings\n\
+         app = FastAPI()\n\
+         app.include_router(api_router, prefix=settings.API_V1_STR)\n",
+    );
+    write_file(
+        &scratch.path.join("frontend/src/client/sdk.gen.ts"),
+        "import { OpenAPI } from './core/OpenAPI';\n\
+         import { request as __request } from './core/request';\n\
+         export class ItemsService {\n\
+           public static readItems() { return __request(OpenAPI, { method: 'GET', url: '/api/v1/items/' }); }\n\
+           public static createItem() { return __request(OpenAPI, { method: 'POST', url: '/api/v1/items/' }); }\n\
+           public static updateItem() { return __request(OpenAPI, { method: 'PUT', url: '/api/v1/items/{id}' }); }\n\
+           public static deleteItem() { return __request(OpenAPI, { method: 'DELETE', url: '/api/v1/items/{id}' }); }\n\
+         }\n",
+    );
+    write_file(
+        &scratch.path.join("frontend/src/client/index.ts"),
+        "export * from './sdk.gen';\n",
+    );
+    write_file(
+        &scratch.path.join("frontend/src/routes/_layout/items.tsx"),
+        "import { ItemsService } from '../../client';\n\
+         export function ItemsPage() { return ItemsService.readItems(); }\n",
+    );
+    write_file(
+        &scratch.path.join("frontend/src/components/Items/AddItem.tsx"),
+        "import { ItemsService } from '../../client';\n\
+         export function AddItem(queryClient: any) {\n\
+           ItemsService.createItem();\n\
+           queryClient.invalidateQueries({ queryKey: ['items'] });\n\
+         }\n",
+    );
+    write_file(
+        &scratch.path.join("frontend/src/components/Items/EditItem.tsx"),
+        "import { ItemsService } from '../../client';\n\
+         export function EditItem(queryClient: any) {\n\
+           ItemsService.updateItem();\n\
+           queryClient.invalidateQueries({ queryKey: ['items'] });\n\
+         }\n",
+    );
+    write_file(
+        &scratch.path.join("frontend/src/components/Items/DeleteItem.tsx"),
+        "import { ItemsService } from '../../client';\n\
+         export function DeleteItem() { return ItemsService.deleteItem(); }\n",
+    );
+    index(&scratch.path);
+
+    let read = query(&scratch.path, &["callers", "read_items", "--json"]);
+    assert_eq!(read.status.code(), Some(0), "read_items: {}", stderr_text(&read));
+    let read_val: serde_json::Value = serde_json::from_slice(&read.stdout).expect("read_items json");
+    assert_eq!(json_callers(&read_val), vec!["frontend/src/routes/_layout/items.tsx"]);
+
+    let create = query(&scratch.path, &["callers", "create_item", "--json"]);
+    let create_val: serde_json::Value = serde_json::from_slice(&create.stdout).expect("create_item json");
+    assert_eq!(json_callers(&create_val), vec!["frontend/src/components/Items/AddItem.tsx"]);
+
+    let update = query(&scratch.path, &["callers", "update_item", "--json"]);
+    let update_val: serde_json::Value = serde_json::from_slice(&update.stdout).expect("update_item json");
+    assert_eq!(json_callers(&update_val), vec!["frontend/src/components/Items/EditItem.tsx"]);
+
+    let del = query(&scratch.path, &["callers", "delete_item", "--json"]);
+    let del_val: serde_json::Value = serde_json::from_slice(&del.stdout).expect("delete_item json");
+    assert_eq!(json_callers(&del_val), vec!["frontend/src/components/Items/DeleteItem.tsx"]);
+
+    // Full runtime-prefixed path lookup must succeed.
+    let by_path = query(&scratch.path, &["callers", "--path", "/api/v1/items/", "--json"]);
+    assert_eq!(by_path.status.code(), Some(0), "by_path: {}", stderr_text(&by_path));
+    let by_path_val: serde_json::Value = serde_json::from_slice(&by_path.stdout).expect("by_path json");
+    assert_eq!(by_path_val["matches"].as_array().expect("matches").len(), 4);
+}
+
+#[test]
+fn type_only_ts_cycles_are_excluded_by_default_and_included_with_flag() {
+    let scratch = Scratch::new("type-only-cycles");
+    write_file(
+        &scratch.path.join("src/constants.ts"),
+        "import type { Config } from './types';\nexport const DEF = 1;\nexport type Seen = Config;\n",
+    );
+    write_file(
+        &scratch.path.join("src/types.ts"),
+        "import type { DEF } from './constants';\nexport interface Config { n: typeof DEF; }\n",
+    );
+    write_file(&scratch.path.join(".codearch.toml"), "max_cycles = 0\n");
+    index(&scratch.path);
+
+    let cyc = query(&scratch.path, &["cycles", "--json"]);
+    assert_eq!(cyc.status.code(), Some(0));
+    let cyc_val: serde_json::Value = serde_json::from_slice(&cyc.stdout).expect("cycles json");
+    assert_eq!(cyc_val["count"], 0);
+
+    let chk = query(&scratch.path, &["check", "--json"]);
+    assert_eq!(chk.status.code(), Some(0), "check should ignore type-only cycles by default: {}", stderr_text(&chk));
+    let chk_val: serde_json::Value = serde_json::from_slice(&chk.stdout).expect("check json");
+    assert_eq!(chk_val["ok"], true);
+
+    let cyc_types = query(&scratch.path, &["cycles", "--include-types", "--json"]);
+    assert_eq!(cyc_types.status.code(), Some(0));
+    let cyc_types_val: serde_json::Value = serde_json::from_slice(&cyc_types.stdout).expect("cycles include-types json");
+    assert_eq!(cyc_types_val["count"], 1);
+
+    let chk_types = query(&scratch.path, &["check", "--include-types", "--json"]);
+    assert_eq!(chk_types.status.code(), Some(1));
+    let chk_types_val: serde_json::Value = serde_json::from_slice(&chk_types.stdout).expect("check include-types json");
+    assert_eq!(chk_types_val["ok"], false);
+    assert_eq!(chk_types_val["cycle_limit_exceeded"], true);
+}
+
+#[test]
+fn help_lists_non_empty_descriptions_for_every_subcommand() {
+    let out = codearch(&["--help".into()]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8(out.stdout).expect("help utf8");
+    for sub in ["importers", "deps", "callers", "impact", "cycles", "check", "mcp", "setup", "agents"] {
+        let line = text
+            .lines()
+            .find(|l| l.trim_start().starts_with(sub) && l.trim_start()[sub.len()..].starts_with(' '))
+            .unwrap_or_else(|| panic!("missing subcommand '{sub}' description in:\n{text}"));
+        assert!(
+            line.trim_start()[sub.len()..].trim().len() >= 10,
+            "subcommand '{sub}' has empty/too-short description: '{line}'"
+        );
+    }
 }

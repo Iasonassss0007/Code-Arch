@@ -2,7 +2,7 @@
 
 Give your AI coding agent a real map of your codebase so it stops guessing with grep.
 
-`codearch` runs locally on TypeScript, JavaScript, Vue, Svelte, and Python repos. It auto-indexes on the first call, refreshes when files change, and keeps its cache outside your repo so `git status` stays clean.
+`codearch` runs locally on TypeScript, JavaScript, Vue, Svelte, and Python repos. Over MCP, it auto-indexes on the first call, refreshes when files change, and keeps its cache outside your repo so `git status` stays clean.
 
 ## Setup
 

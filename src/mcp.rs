@@ -389,6 +389,11 @@ impl Server {
             Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.trim()),
             _ => return tool_error(id, "cycles 'path' must be a non-empty string"),
         };
+        let include_types = match args.get("include_types") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::Bool(b)) => *b,
+            _ => return tool_error(id, "cycles 'include_types' must be a boolean"),
+        };
         let limit = match parse_positive_usize(args.get("limit"), "cycles 'limit'") {
             Ok(v) => v,
             Err(msg) => return tool_error(id, &msg),
@@ -406,7 +411,14 @@ impl Server {
             Ok(loaded) => loaded,
             Err(e) => return tool_error(id, &missing_index_error(&e, &fresh)),
         };
-        reply_outcome(id, crate::check::answer_cycles(&loaded.forward, target.as_deref(), limit, fresh))
+        let graph = if include_types {
+            loaded.forward.as_ref().clone()
+        } else if let Ok(sym) = self.load_symbols(&dir, &repo) {
+            crate::check::strip_type_only_edges(&loaded.forward, &sym.type_only_edges)
+        } else {
+            loaded.forward.as_ref().clone()
+        };
+        reply_outcome(id, crate::check::answer_cycles(&graph, target.as_deref(), limit, fresh))
     }
 
     fn call_check(&self, id: &serde_json::Value, args: &serde_json::Value) -> serde_json::Value {
@@ -414,6 +426,11 @@ impl Server {
             None | Some(serde_json::Value::Null) => None,
             Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(PathBuf::from(s.trim())),
             _ => return tool_error(id, "check 'config' must be a non-empty string"),
+        };
+        let include_types = match args.get("include_types") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::Bool(b)) => *b,
+            _ => return tool_error(id, "check 'include_types' must be a boolean"),
         };
         let limit = match parse_positive_usize(args.get("limit"), "check 'limit'") {
             Ok(v) => v,
@@ -429,7 +446,14 @@ impl Server {
             Ok(loaded) => loaded,
             Err(e) => return tool_error(id, &missing_index_error(&e, &fresh)),
         };
-        let report = crate::check::evaluate(&loaded.forward, &cfg);
+        let cycle_graph = if include_types {
+            loaded.forward.as_ref().clone()
+        } else if let Ok(sym) = self.load_symbols(&dir, &repo) {
+            crate::check::strip_type_only_edges(&loaded.forward, &sym.type_only_edges)
+        } else {
+            loaded.forward.as_ref().clone()
+        };
+        let report = crate::check::evaluate_with_cycle_graph(&loaded.forward, &cycle_graph, &cfg);
         let json = crate::check::check_json_limited(&report, limit, &fresh);
         result_reply(id, serde_json::json!({"content": [{"type": "text", "text": json}]}))
     }
@@ -447,23 +471,7 @@ fn parse_positive_usize(val: Option<&serde_json::Value>, label: &str) -> Result<
 }
 
 fn reply_outcome(id: &serde_json::Value, out: LookupOutcome) -> serde_json::Value {
-    let payload = match out.miss {
-        Some(reason) => match serde_json::from_str::<serde_json::Value>(&out.json) {
-            Ok(mut val) => {
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("message".into(), serde_json::json!(reason));
-                }
-                val.to_string()
-            }
-            Err(_) => serde_json::json!({
-                "message": reason,
-                "freshness": out.freshness.to_json(),
-            })
-            .to_string(),
-        },
-        None => out.json,
-    };
-    tool_text(id, &payload, false)
+    tool_text(id, &query::outcome_json(&out), out.not_in_index)
 }
 
 fn missing_index_error(err: &str, fresh: &freshness::Freshness) -> String {
@@ -554,11 +562,12 @@ fn tools_list() -> serde_json::Value {
             },
             {
                 "name": "cycles",
-                "description": "Circular import chains across repo or involving path.",
+                "description": "Circular import chains across repo or involving path (excludes TS type-only imports by default).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "path": {"type": "string", "description": "Filter cycles involving this file."},
+                        "include_types": {"type": "boolean", "description": "Include TypeScript type-only imports (default false)."},
                         "limit": limit_prop,
                         "repo": repo_prop
                     }
@@ -571,6 +580,7 @@ fn tools_list() -> serde_json::Value {
                     "type": "object",
                     "properties": {
                         "config": {"type": "string", "description": "Config path (default <repo>/.codearch.toml)."},
+                        "include_types": {"type": "boolean", "description": "Include TypeScript type-only imports in max_cycles (default false)."},
                         "limit": limit_prop,
                         "repo": repo_prop
                     }

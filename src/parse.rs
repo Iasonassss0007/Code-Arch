@@ -13,12 +13,25 @@ const EXPORT_NODE: &str = "export_statement";
 const PY_SKIPPED_NAMES: &[&str] = &["__init__"];
 const MAX_DEPTH: usize = 400;
 const MAX_ROUTE_LITERAL: usize = 120;
-const HTTP_MARKERS: &[&str] = &["HttpClient", "this.http.", "fetch(", "$fetch(", "ofetch", "axios", "ky.", "useFetch("];
+const HTTP_MARKERS: &[&str] = &[
+    "HttpClient", "this.http.", "fetch(", "$fetch(", "ofetch", "axios", "ky.", "useFetch(",
+    "__request(", "OpenAPI",
+];
 const HTTP_GET_RECEIVERS: &[&str] = &["http", "axios", "api", "client", "fetch", "ky", "request"];
-const ROUTER_PATH_KEYS: &[&str] = &["path", "redirectTo", "routerLink"];
+const ROUTER_PATH_KEYS: &[&str] = &["path", "redirectTo", "routerLink", "queryKey", "mutationKey"];
 const NON_REQUEST_METHODS: &[&str] = &[
     "navigate", "navigateByUrl", "getElementById", "querySelector",
     "addControl", "removeControl", "setControl", "replace",
+    "invalidateQueries", "setQueryData", "getQueryData", "cancelQueries",
+    "refetchQueries", "removeQueries", "resetQueries",
+];
+const COMMON_CALL_NAMES: &[&str] = &[
+    "useState", "useEffect", "useMemo", "useCallback", "useRef", "useContext", "useReducer",
+    "useQuery", "useMutation", "useQueryClient", "useForm", "useNavigate", "useParams", "useSearch",
+    "forEach", "filter", "reduce", "includes", "indexOf", "slice", "splice", "concat", "push", "join",
+    "split", "trim", "replace", "match", "toString", "valueOf", "entries", "values", "keys", "assign",
+    "stringify", "parse", "resolve", "reject", "then", "catch", "finally", "preventDefault", "stopPropagation",
+    "invalidateQueries", "setQueryData", "getQueryData", "register", "handleSubmit", "reset", "watch",
 ];
 const SYMBOL_NODES: &[(&str, SymbolKind)] = &[
     ("function_declaration", SymbolKind::Function),
@@ -44,6 +57,23 @@ pub struct ImportBinding {
     /// Present when this binding re-exports the symbol (under `exported` name, or `"*"` for passthrough).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exported: Option<String>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct FrontendCall {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    pub segments: Vec<String>,
+    /// Enclosing method/function name when called inside an SDK/service wrapper (e.g. `readItems`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler: Option<String>,
+    /// True for OpenAPI/SDK request-config object calls (`__request(OpenAPI, { method, url })`, `client.get({ url })`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sdk_style: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -72,6 +102,19 @@ pub struct FileParse {
     pub bindings: Vec<ImportBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_export: Option<String>,
+    /// Specifiers imported/re-exported exclusively via TypeScript `import type` / `export type`
+    /// (erased at compile time; excluded from runtime cycle checks by default).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_only_specs: Vec<String>,
+    /// Structured frontend HTTP requests (`fetch`, `axios`, OpenAPI SDK `__request`, etc.).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frontend_calls: Vec<FrontendCall>,
+    /// Function/method names called in JS/TS files (used to attribute OpenAPI SDK methods to callers).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub called_names: Vec<String>,
+    /// Python uppercase path constants (e.g. `API_V1_STR: str = "/api/v1"`) for resolving router prefixes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub py_path_consts: Vec<(String, Vec<String>)>,
     pub partial: bool,
 }
 
@@ -79,6 +122,8 @@ pub struct FileParse {
 pub struct Route {
     pub segments: Vec<String>,
     pub view: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -91,6 +136,9 @@ pub struct RouteInclude {
 pub struct RouterMount {
     pub segments: Vec<String>,
     pub target: String,
+    /// Constant identifier when prefix is e.g. `prefix=settings.API_V1_STR` instead of a string literal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_const: Option<String>,
 }
 
 pub struct Parsers {
@@ -174,8 +222,18 @@ pub fn parse_all_cached(
 
 fn parse_sfc(parsers: &mut Parsers, id: FileId, src: &str) -> FileParse {
     let mut out = FileParse { file: id, ..Default::default() };
+    let mut value_specs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut type_specs: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (lang, body) in script_blocks(src) {
         let one = parse_one(parsers, id, lang, &body);
+        let one_type: std::collections::HashSet<&str> = one.type_only_specs.iter().map(String::as_str).collect();
+        for r in &one.refs {
+            if one_type.contains(r.specifier.as_str()) {
+                type_specs.insert(r.specifier.clone());
+            } else {
+                value_specs.insert(r.specifier.clone());
+            }
+        }
         out.refs.extend(one.refs);
         out.symbols.extend(one.symbols);
         out.urls.extend(one.urls);
@@ -183,16 +241,22 @@ fn parse_sfc(parsers: &mut Parsers, id: FileId, src: &str) -> FileParse {
         out.url_segment_seqs.extend(one.url_segment_seqs);
         out.extends.extend(one.extends);
         out.bindings.extend(one.bindings);
+        out.frontend_calls.extend(one.frontend_calls);
+        out.called_names.extend(one.called_names);
         if out.default_export.is_none() {
             out.default_export = one.default_export;
         }
         out.http |= one.http;
         out.partial |= one.partial;
     }
+    out.type_only_specs = type_specs.into_iter().filter(|s| !value_specs.contains(s)).collect();
     sort_dedup(&mut out.urls);
     sort_dedup(&mut out.url_segments);
     sort_dedup(&mut out.url_segment_seqs);
     sort_dedup(&mut out.bindings);
+    sort_dedup(&mut out.type_only_specs);
+    sort_dedup(&mut out.frontend_calls);
+    sort_dedup(&mut out.called_names);
     out
 }
 
@@ -290,6 +354,8 @@ pub fn parse_one_treesitter(parsers: &mut Parsers, id: FileId, lang: Language, s
     };
     let mut local_imports: Vec<(String, String, String)> = Vec::new();
     let mut local_exports: Vec<(String, String)> = Vec::new();
+    let mut type_specs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut value_specs: std::collections::HashSet<String> = std::collections::HashSet::new();
     let visit_ctx = VisitCtx {
         src,
         py: lang.is_python(),
@@ -300,8 +366,14 @@ pub fn parse_one_treesitter(parsers: &mut Parsers, id: FileId, lang: Language, s
     let mut ts_bindings = TsBindingsAcc {
         local_imports: &mut local_imports,
         local_exports: &mut local_exports,
+        type_specs: &mut type_specs,
+        value_specs: &mut value_specs,
     };
     visit(root, &visit_ctx, &mut ts_bindings, false, false, 0, &mut out);
+    if !lang.is_python() {
+        out.type_only_specs = type_specs.into_iter().filter(|s| !value_specs.contains(s)).collect();
+        sort_dedup(&mut out.type_only_specs);
+    }
     if !lang.is_python() && !local_exports.is_empty() && !local_imports.is_empty() {
         for (local_name, exported_name) in &local_exports {
             for (imp_local, spec, imported) in &local_imports {
@@ -321,13 +393,16 @@ pub fn parse_one_treesitter(parsers: &mut Parsers, id: FileId, lang: Language, s
         if src.contains("path(") || src.contains("re_path(") || src.contains("url(") || src.contains("register(") {
             python_routes(root, src, &[], &mut out.routes, &mut out.includes, 0);
         }
+        sort_dedup(&mut out.py_path_consts);
     } else {
         if src.contains("@Controller") {
             ts_nest_routes(root, src, &mut out.routes);
         }
-        out.http = HTTP_MARKERS.iter().any(|m| src.contains(m));
+        out.http = HTTP_MARKERS.iter().any(|m| src.contains(m)) || !out.frontend_calls.is_empty();
         sort_dedup(&mut out.url_segments);
         sort_dedup(&mut out.url_segment_seqs);
+        sort_dedup(&mut out.frontend_calls);
+        sort_dedup(&mut out.called_names);
     }
     out
 }
@@ -477,6 +552,13 @@ fn fast_parse_ts(id: FileId, lang: Language, src: &str) -> Option<FileParse> {
         || src.contains("path:")
         || src.contains("redirectTo:")
         || src.contains("routerLink:")
+        || src.contains("queryKey")
+        || src.contains("mutationKey")
+        || src.contains("url:")
+        || src.contains("fetch(")
+        || src.contains("__request(")
+        || src.contains("OpenAPI")
+        || src.contains("invalidateQueries")
     {
         return None;
     }
@@ -593,7 +675,7 @@ fn parse_ts_simple_fn(after_fn: &str, lang: Language) -> Option<(&str, &str)> {
         return None;
     }
     let body = body_with_close.strip_suffix('}')?.trim();
-    if body.contains(['{', '}'])
+    if body.contains(['{', '}', '('])
         || body.contains("const ")
         || body.contains("let ")
         || body.contains("var ")
@@ -609,7 +691,7 @@ fn parse_ts_simple_const(after_const: &str, lang: Language) -> Option<(&str, &st
     let (lhs, rhs_raw) = after_const.split_once('=')?;
     let rhs = rhs_raw.trim();
     if rhs.is_empty()
-        || rhs.contains(['{', '}', ','])
+        || rhs.contains(['{', '}', ',', '('])
         || rhs.contains("=>")
         || rhs.contains("function ")
         || rhs.contains("const ")
@@ -708,7 +790,7 @@ fn fast_parse_py(id: FileId, src: &str) -> Option<FileParse> {
         return None;
     }
     let mut out = FileParse { file: id, ..Default::default() };
-    let mut pending_decs: Vec<String> = Vec::new();
+    let mut pending_decs: Vec<(Option<String>, String)> = Vec::new();
     let mut has_pending_decorator = false;
     let mut expect_def_body = false;
     let mut in_def = false;
@@ -814,7 +896,7 @@ fn fast_parse_py(id: FileId, src: &str) -> Option<FileParse> {
             if matches!(method, "route" | "get" | "post" | "put" | "patch" | "delete" | "head" | "options" | "trace" | "api_route")
                 && pattern.contains('/')
             {
-                pending_decs.push(pattern.to_string());
+                pending_decs.push((normalize_http_method(method), pattern.to_string()));
             }
             has_pending_decorator = true;
             continue;
@@ -829,10 +911,10 @@ fn fast_parse_py(id: FileId, src: &str) -> Option<FileParse> {
             {
                 return None;
             }
-            for pattern in pending_decs.drain(..) {
+            for (http_method, pattern) in pending_decs.drain(..) {
                 let segments = route_segments(&pattern);
-                if !segments.is_empty() {
-                    out.routes.push(Route { segments, view: name.to_string() });
+                if !segments.is_empty() || pattern.starts_with('/') {
+                    out.routes.push(Route { segments, view: name.to_string(), method: http_method });
                 }
             }
             has_pending_decorator = false;
@@ -902,7 +984,7 @@ fn python_routes(node: Node, src: &str, prefix: &[String], out: &mut Vec<Route>,
         let mut segments = prefix.to_vec();
         segments.extend(route_segments(&pattern));
         if let Some(view) = view_name(target, src) {
-            out.push(Route { segments, view });
+            out.push(Route { segments, view, method: None });
         } else {
             if let Some(module) = django_include_specifier(target, src).and_then(|s| s.strip_prefix(DJANGO_INCLUDE_MARKER).map(str::to_string)) {
                 includes.push(RouteInclude { segments: segments.clone(), module });
@@ -956,6 +1038,8 @@ struct VisitCtx<'a> {
 struct TsBindingsAcc<'a> {
     local_imports: &'a mut Vec<(String, String, String)>,
     local_exports: &'a mut Vec<(String, String)>,
+    type_specs: &'a mut std::collections::HashSet<String>,
+    value_specs: &'a mut std::collections::HashSet<String>,
 }
 
 fn visit(
@@ -992,10 +1076,17 @@ fn visit(
         let exported = in_export || kind == EXPORT_NODE;
         if IMPORT_NODES.contains(&kind) {
             if let Some(spec) = node.child_by_field_name("source").and_then(|s| string_value(s, src)) {
-                if kind == "import_statement" {
+                let is_type_only = if kind == "import_statement" {
                     extract_ts_import_bindings(node, src, &spec, ts_bindings.local_imports, &mut out.bindings);
+                    ts_import_is_type_only(node, src)
                 } else {
                     extract_ts_reexport_bindings(node, src, &spec, &mut out.bindings);
+                    ts_export_is_type_only(node, src)
+                };
+                if is_type_only {
+                    ts_bindings.type_specs.insert(spec.clone());
+                } else {
+                    ts_bindings.value_specs.insert(spec.clone());
                 }
                 out.refs.push(RawRef { specifier: spec, line });
             } else if kind == EXPORT_NODE {
@@ -1006,16 +1097,19 @@ fn visit(
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
                 if let Some(spec) = string_value(child, src) {
+                    ts_bindings.value_specs.insert(spec.clone());
                     out.bindings.push(ImportBinding { specifier: spec.clone(), imported: "*".into(), exported: None });
                     out.refs.push(RawRef { specifier: spec, line });
                 }
             }
         }
         if let Some(spec) = augmented.and_then(|n| string_value(n, src)).filter(|s| !s.contains('*')) {
+            ts_bindings.type_specs.insert(spec.clone());
             out.refs.push(RawRef { specifier: spec, line });
         }
         if kind == "call_expression" {
             if let Some(spec) = import_call_specifier(node, src) {
+                ts_bindings.value_specs.insert(spec.clone());
                 extract_ts_require_bindings(node, src, &spec, ts_bindings.local_imports, &mut out.bindings);
                 out.refs.push(RawRef { specifier: spec, line });
             }
@@ -1030,8 +1124,16 @@ fn visit(
             }
             if is_route_decl {
                 skip_first_arg_id = ts_first_arg_node(node).map(|n| n.id());
-            } else if let Some(u) = ts_first_string_arg(node, src).filter(|r| r.starts_with('/')).and_then(|r| normalize_url(&r)) {
-                out.urls.push(u);
+            } else {
+                if let Some(name) = ts_called_name(node, src) {
+                    out.called_names.push(name);
+                }
+                if let Some(fc) = extract_ts_frontend_call(node, src) {
+                    out.frontend_calls.push(fc);
+                }
+                if let Some(u) = ts_first_string_arg(node, src).filter(|r| r.starts_with('/')).and_then(|r| normalize_url(&r)) {
+                    out.urls.push(u);
+                }
             }
         }
         let literal = match kind {
@@ -1088,6 +1190,64 @@ fn visit(
         }
         visit(child, ctx, ts_bindings, in_export || kind == EXPORT_NODE, child_spec, depth + 1, out);
     }
+}
+
+fn ts_has_type_keyword(node: Node, src: &str) -> bool {
+    let mut cur = node.walk();
+    node.children(&mut cur)
+        .any(|c| !c.is_named() && node_text(c, src) == Some("type"))
+}
+
+fn ts_import_is_type_only(node: Node, src: &str) -> bool {
+    if ts_has_type_keyword(node, src) {
+        return true;
+    }
+    let mut cur = node.walk();
+    let Some(clause) = node.children(&mut cur).find(|c| c.kind() == "import_clause") else {
+        return false;
+    };
+    let mut c2 = clause.walk();
+    let mut saw_named = false;
+    for child in clause.children(&mut c2) {
+        match child.kind() {
+            "identifier" | "namespace_import" => return false,
+            "named_imports" => {
+                saw_named = true;
+                let mut nc = child.walk();
+                let mut count = 0usize;
+                for spec in child.children(&mut nc).filter(|n| n.kind() == "import_specifier") {
+                    count += 1;
+                    if !ts_has_type_keyword(spec, src) {
+                        return false;
+                    }
+                }
+                if count == 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    saw_named
+}
+
+fn ts_export_is_type_only(node: Node, src: &str) -> bool {
+    if ts_has_type_keyword(node, src) {
+        return true;
+    }
+    let mut cur = node.walk();
+    let Some(clause) = node.children(&mut cur).find(|c| c.kind() == "export_clause") else {
+        return false;
+    };
+    let mut ec = clause.walk();
+    let mut count = 0usize;
+    for spec in clause.children(&mut ec).filter(|n| n.kind() == "export_specifier") {
+        count += 1;
+        if !ts_has_type_keyword(spec, src) {
+            return false;
+        }
+    }
+    count > 0
 }
 
 fn ts_ident_text<'a>(node: Node, src: &'a str) -> Option<&'a str> {
@@ -1361,6 +1521,20 @@ fn visit_python(node: Node, src: &str, line: usize, router_prefixes: &HashMap<St
                 out.urls.push(u);
             }
         }
+        "assignment" => {
+            if let (Some(left), Some(right)) = (node.child_by_field_name("left"), node.child_by_field_name("right"))
+                && left.kind() == "identifier"
+                && let Some(name) = node_text(left, src)
+                && name.len() >= 3
+                && name.bytes().any(|b| b.is_ascii_uppercase())
+                && let Some(val) = string_value(right, src).filter(|s| s.starts_with('/'))
+            {
+                let segs = route_segments(&val);
+                if !segs.is_empty() {
+                    out.py_path_consts.push((name.to_string(), segs));
+                }
+            }
+        }
         "function_definition" | "class_definition" => {
             if node.kind() == "function_definition" {
                 push_decorator_routes(node, src, router_prefixes, out);
@@ -1570,6 +1744,30 @@ fn python_router_prefixes(root: Node, src: &str) -> HashMap<String, Vec<String>>
     map
 }
 
+fn normalize_http_method(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "GET" => Some("GET".into()),
+        "POST" => Some("POST".into()),
+        "PUT" => Some("PUT".into()),
+        "PATCH" => Some("PATCH".into()),
+        "DELETE" => Some("DELETE".into()),
+        "HEAD" => Some("HEAD".into()),
+        "OPTIONS" => Some("OPTIONS".into()),
+        _ => None,
+    }
+}
+
+fn python_kwarg_node<'a>(args: Node<'a>, src: &str, keys: &[&str]) -> Option<Node<'a>> {
+    let mut cursor = args.walk();
+    for child in args.named_children(&mut cursor).filter(|c| c.kind() == "keyword_argument") {
+        let name = child.child_by_field_name("name").and_then(|n| node_text(n, src))?;
+        if keys.contains(&name) {
+            return child.child_by_field_name("value");
+        }
+    }
+    None
+}
+
 fn python_router_mount(node: Node, src: &str) -> Option<RouterMount> {
     let callee = node.child_by_field_name("function").filter(|c| c.kind() == "attribute")?;
     let method = node_text(callee.child_by_field_name("attribute")?, src)?;
@@ -1577,15 +1775,32 @@ fn python_router_mount(node: Node, src: &str) -> Option<RouterMount> {
         return None;
     }
     let args = node.child_by_field_name("arguments")?;
-    let segments = route_segments(&python_kwarg_string(args, src, &["prefix", "url_prefix"])?);
-    if segments.is_empty() {
+    let target = node_text(*positional_py_args(args).first()?, src)?.split('.').next()?.trim();
+    if !is_identifier(target) {
         return None;
     }
-    let target = node_text(*positional_py_args(args).first()?, src)?.split('.').next()?.trim();
-    is_identifier(target).then(|| RouterMount { segments, target: target.to_string() })
+    let prefix_node = python_kwarg_node(args, src, &["prefix", "url_prefix"])?;
+    if let Some(lit) = string_value(prefix_node, src) {
+        let segments = route_segments(&lit);
+        if segments.is_empty() {
+            return None;
+        }
+        return Some(RouterMount { segments, target: target.to_string(), prefix_const: None });
+    }
+    // Support runtime/config constant prefixes like `prefix=settings.API_V1_STR` or `prefix=API_V1_STR`.
+    let const_name = match prefix_node.kind() {
+        "identifier" => node_text(prefix_node, src),
+        "attribute" => prefix_node.child_by_field_name("attribute").and_then(|a| node_text(a, src)),
+        _ => None,
+    }?;
+    (is_identifier(const_name) && const_name.len() >= 3).then(|| RouterMount {
+        segments: Vec::new(),
+        target: target.to_string(),
+        prefix_const: Some(const_name.to_string()),
+    })
 }
 
-fn decorator_route_info(decorator: Node, src: &str) -> Option<(Option<String>, String)> {
+fn decorator_route_info(decorator: Node, src: &str) -> Option<(Option<String>, Option<String>, String)> {
     let mut cursor = decorator.walk();
     let call = decorator.children(&mut cursor).find(|c| c.kind() == "call")?;
     let callee = call.child_by_field_name("function").filter(|c| c.kind() == "attribute")?;
@@ -1595,7 +1810,20 @@ fn decorator_route_info(decorator: Node, src: &str) -> Option<(Option<String>, S
     }
     let receiver = callee.child_by_field_name("object").and_then(|o| node_text(o, src)).map(str::to_string);
     let args = call.child_by_field_name("arguments")?;
-    Some((receiver, string_value(*positional_py_args(args).first()?, src)?))
+    let mut http_method = normalize_http_method(name);
+    if http_method.is_none()
+        && let Some(methods_val) = python_kwarg_node(args, src, &["methods"])
+    {
+        let mut mc = methods_val.walk();
+        let lits: Vec<String> = methods_val
+            .named_children(&mut mc)
+            .filter_map(|c| string_value(c, src).and_then(|s| normalize_http_method(&s)))
+            .collect();
+        if lits.len() == 1 {
+            http_method = lits.into_iter().next();
+        }
+    }
+    Some((receiver, http_method, string_value(*positional_py_args(args).first()?, src)?))
 }
 
 fn push_decorator_routes(func: Node, src: &str, router_prefixes: &HashMap<String, Vec<String>>, out: &mut FileParse) {
@@ -1603,14 +1831,14 @@ fn push_decorator_routes(func: Node, src: &str, router_prefixes: &HashMap<String
     let Some(view) = func.child_by_field_name("name").and_then(|n| node_text(n, src)).map(str::to_string) else { return };
     let mut cursor = parent.walk();
     for child in parent.children(&mut cursor).filter(|c| c.kind() == "decorator") {
-        let Some((receiver, pattern)) = decorator_route_info(child, src) else { continue };
+        let Some((receiver, http_method, pattern)) = decorator_route_info(child, src) else { continue };
         let prefix = receiver.as_deref().and_then(|r| router_prefixes.get(r)).map_or(&[][..], Vec::as_slice);
         if prefix.is_empty() && !pattern.contains('/') {
             continue;
         }
         let mut segments = prefix.to_vec();
         segments.extend(route_segments(&pattern));
-        if segments.is_empty() {
+        if segments.is_empty() && !pattern.starts_with('/') {
             continue;
         }
         if !prefix.is_empty()
@@ -1618,7 +1846,7 @@ fn push_decorator_routes(func: Node, src: &str, router_prefixes: &HashMap<String
         {
             out.urls.push(u);
         }
-        out.routes.push(Route { segments, view: view.clone() });
+        out.routes.push(Route { segments, view: view.clone(), method: http_method });
     }
 }
 
@@ -1736,7 +1964,140 @@ fn ts_router_mount(call: Node, src: &str, has_backend_fw: bool) -> Option<Router
         "member_expression" => node_text(last, src)?.split('.').next()?.trim(),
         _ => return None,
     };
-    is_identifier(target).then(|| RouterMount { segments, target: target.to_string() })
+    is_identifier(target).then(|| RouterMount { segments, target: target.to_string(), prefix_const: None })
+}
+
+fn ts_called_name(call: Node, src: &str) -> Option<String> {
+    let func = call.child_by_field_name("function")?;
+    let name = match func.kind() {
+        "identifier" => node_text(func, src)?,
+        "member_expression" => func.child_by_field_name("property").and_then(|p| node_text(p, src))?,
+        _ => return None,
+    };
+    (name.len() >= 4 && is_js_identifier(name) && !COMMON_CALL_NAMES.contains(&name)).then(|| name.to_string())
+}
+
+fn ts_string_or_template(node: Node, src: &str) -> Option<String> {
+    match node.kind() {
+        "string" => string_value(node, src),
+        "template_string" => node_text(node, src).map(str::to_string),
+        _ => None,
+    }
+}
+
+fn ts_object_string_prop(obj: Node, src: &str, keys: &[&str]) -> Option<String> {
+    if obj.kind() != "object" {
+        return None;
+    }
+    let mut cur = obj.walk();
+    for child in obj.named_children(&mut cur).filter(|c| c.kind() == "pair") {
+        let key = child
+            .child_by_field_name("key")
+            .and_then(|k| node_text(k, src))
+            .map(|s| s.trim_matches(|c| c == '\'' || c == '"'))?;
+        if keys.contains(&key)
+            && let Some(val) = child.child_by_field_name("value")
+            && let Some(s) = ts_string_or_template(val, src)
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn ts_enclosing_handler(node: Node, src: &str) -> Option<String> {
+    let mut cur = node.parent();
+    while let Some(n) = cur {
+        match n.kind() {
+            "method_definition" | "function_declaration" | "generator_function_declaration" | "variable_declarator" => {
+                if let Some(name) = n.child_by_field_name("name").and_then(|x| node_text(x, src))
+                    && is_js_identifier(name)
+                    && name.len() >= 3
+                {
+                    return Some(name.to_string());
+                }
+            }
+            _ => {}
+        }
+        cur = n.parent();
+    }
+    None
+}
+
+fn extract_ts_frontend_call(call: Node, src: &str) -> Option<FrontendCall> {
+    let func = call.child_by_field_name("function")?;
+    let args = ts_call_args(call);
+    if args.is_empty() {
+        return None;
+    }
+
+    // Pattern 1: Request-config object (`__request(OpenAPI, { method: 'GET', url: '/api/v1/items/' })`,
+    // `axios({ method: 'POST', url: '...' })`, `client.get({ url: '/api/v1/items/' })`).
+    let callee_verb = match func.kind() {
+        "member_expression" => func
+            .child_by_field_name("property")
+            .and_then(|p| node_text(p, src))
+            .and_then(normalize_http_method),
+        _ => None,
+    };
+    for &arg in &args {
+        if arg.kind() == "object"
+            && let Some(url_raw) = ts_object_string_prop(arg, src, &["url"])
+        {
+            let segments = route_segments(&url_raw);
+            if !segments.is_empty() {
+                let method = ts_object_string_prop(arg, src, &["method"])
+                    .and_then(|m| normalize_http_method(&m))
+                    .or_else(|| callee_verb.clone());
+                let handler = ts_enclosing_handler(call, src);
+                return Some(FrontendCall { method, segments, handler, sdk_style: true });
+            }
+        }
+    }
+
+    // Pattern 2: `fetch(url, init?)`, `$fetch(url, init?)`, `useFetch(url, init?)`
+    let callee_leaf = match func.kind() {
+        "identifier" => node_text(func, src)?,
+        "member_expression" => func.child_by_field_name("property").and_then(|p| node_text(p, src))?,
+        _ => return None,
+    };
+    if matches!(callee_leaf, "fetch" | "$fetch" | "useFetch" | "ofetch") {
+        let raw_url = ts_string_or_template(args[0], src)?;
+        let segments = route_segments(&raw_url);
+        if segments.is_empty() {
+            return None;
+        }
+        let method = match args.get(1) {
+            None => Some("GET".into()),
+            Some(&init) if init.kind() == "object" => ts_object_string_prop(init, src, &["method"])
+                .and_then(|m| normalize_http_method(&m))
+                .or_else(|| Some("GET".into())),
+            Some(_) => None,
+        };
+        return Some(FrontendCall { method, segments, handler: ts_enclosing_handler(call, src), sdk_style: false });
+    }
+
+    // Pattern 3: `http.get(url)`, `axios.post(url)`, `api.delete(url)`, `this.http.put(url)`, `ky.patch(url)`
+    if func.kind() == "member_expression"
+        && let Some(verb) = callee_verb
+        && let Some(recv) = func.child_by_field_name("object").and_then(|o| ts_receiver_leaf(o, src))
+    {
+        let recv_low = recv.to_ascii_lowercase();
+        if HTTP_GET_RECEIVERS.iter().any(|r| recv_low.contains(r))
+            && let Some(raw_url) = ts_string_or_template(args[0], src)
+        {
+            let segments = route_segments(&raw_url);
+            if !segments.is_empty() {
+                return Some(FrontendCall {
+                    method: Some(verb),
+                    segments,
+                    handler: ts_enclosing_handler(call, src),
+                    sdk_style: false,
+                });
+            }
+        }
+    }
+    None
 }
 
 fn ts_route_from_call(
@@ -1789,7 +2150,7 @@ fn ts_route_from_call(
             format!("{} {label}", method.to_ascii_uppercase())
         }
     };
-    Some(Route { segments, view })
+    Some(Route { segments, view, method: normalize_http_method(method) })
 }
 
 fn ts_decorator_call<'a>(dec: Node<'a>, src: &'a str) -> Option<(&'a str, Option<String>)> {
@@ -1854,6 +2215,7 @@ fn ts_nest_routes(root: Node, src: &str, out: &mut Vec<Route>) {
                                         out.push(Route {
                                             segments: segs,
                                             view: format!("{class_name}.{mname}"),
+                                            method: normalize_http_method(dname),
                                         });
                                     }
                                 }
@@ -1928,10 +2290,10 @@ mod tests {
 
         let flask = parse("@app.route('/api/users')\ndef users(): return None\n", Language::Python);
         assert_eq!(flask.urls, vec!["api/users"]);
-        assert_eq!(flask.routes, vec![Route { segments: vec!["api".into(), "users".into()], view: "users".into() }]);
+        assert_eq!(flask.routes, vec![Route { segments: vec!["api".into(), "users".into()], view: "users".into(), method: None }]);
 
         let fastapi = parse("@app.get('/items/{item_id}')\ndef read_item(): return None\n", Language::Python);
-        assert_eq!(fastapi.routes, vec![Route { segments: vec!["items".into()], view: "read_item".into() }]);
+        assert_eq!(fastapi.routes, vec![Route { segments: vec!["items".into()], view: "read_item".into(), method: Some("GET".into()) }]);
 
         for src in ["@pytest.mark.parametrize('/api/users', ['x'])\ndef c(): ...\n", "@login_required('/api/users')\ndef c(): ...\n", "@app.route(path='/api/users')\ndef u(): ...\n"] {
             assert!(parse(src, Language::Python).routes.is_empty());
@@ -1952,10 +2314,10 @@ mod tests {
         );
         assert_eq!(
             express.router_mounts,
-            vec![RouterMount { segments: vec!["api".into(), "v1".into()], target: "usersRouter".into() }]
+            vec![RouterMount { segments: vec!["api".into(), "v1".into()], target: "usersRouter".into(), prefix_const: None }]
         );
-        assert!(express.routes.contains(&Route { segments: vec!["api".into(), "health".into()], view: "healthCheck".into() }));
-        assert!(express.routes.contains(&Route { segments: vec!["api".into(), "items".into()], view: "POST /api/items".into() }));
+        assert!(express.routes.contains(&Route { segments: vec!["api".into(), "health".into()], view: "healthCheck".into(), method: Some("GET".into()) }));
+        assert!(express.routes.contains(&Route { segments: vec!["api".into(), "items".into()], view: "POST /api/items".into(), method: Some("POST".into()) }));
         assert!(express.url_segments.is_empty(), "route declaration paths must not leak into caller url_segments: {:?}", express.url_segments);
 
         let hono = parse(
@@ -1964,7 +2326,7 @@ mod tests {
              api.get('/orders', listOrders);\n",
             Language::Ts,
         );
-        assert!(hono.routes.contains(&Route { segments: vec!["api".into(), "v2".into(), "orders".into()], view: "listOrders".into() }));
+        assert!(hono.routes.contains(&Route { segments: vec!["api".into(), "v2".into(), "orders".into()], view: "listOrders".into(), method: Some("GET".into()) }));
 
         let nest = parse(
             "import { Controller, Get, Post } from '@nestjs/common';\n\
@@ -1977,8 +2339,8 @@ mod tests {
              }\n",
             Language::Ts,
         );
-        assert!(nest.routes.contains(&Route { segments: vec!["api".into(), "billing".into(), "invoices".into()], view: "BillingController.getInvoice".into() }));
-        assert!(nest.routes.contains(&Route { segments: vec!["api".into(), "billing".into(), "charge".into()], view: "BillingController.charge".into() }));
+        assert!(nest.routes.contains(&Route { segments: vec!["api".into(), "billing".into(), "invoices".into()], view: "BillingController.getInvoice".into(), method: Some("GET".into()) }));
+        assert!(nest.routes.contains(&Route { segments: vec!["api".into(), "billing".into(), "charge".into()], view: "BillingController.charge".into(), method: Some("POST".into()) }));
 
         // Frontend HTTP clients must never be misclassified as backend route declarations.
         for client_src in [

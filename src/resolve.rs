@@ -49,6 +49,8 @@ pub type ResolvedSymbolEdge = (FileId, FileId, String, Option<String>);
 pub struct Resolution {
     pub edges: Vec<(FileId, FileId)>,
     pub symbol_edges: Vec<ResolvedSymbolEdge>,
+    /// Directed edges `(from, to)` that are exclusively TypeScript type-only imports/re-exports.
+    pub type_only_edges: Vec<(FileId, FileId)>,
     pub externals: BTreeMap<String, usize>,
     pub file_externals: Vec<Vec<String>>,
     pub unresolved: Vec<(FileId, String)>,
@@ -125,6 +127,7 @@ struct FileRes {
     file: FileId,
     edges: Vec<(FileId, FileId)>,
     symbol_edges: Vec<ResolvedSymbolEdge>,
+    type_only_edges: Vec<(FileId, FileId)>,
     externals: Vec<String>,
     unresolved: Vec<(FileId, String)>,
     attempts: usize,
@@ -147,12 +150,26 @@ fn resolve_file<'a>(
     let is_py = inv.get(from).language.is_python();
     let mut fr = FileRes { file: from, ..Default::default() };
     let track_specs = !p.bindings.is_empty();
+    let has_type_only = !p.type_only_specs.is_empty();
     let mut spec_targets: FastMap<&'a str, FileId> = FastMap::default();
+    let mut type_targets: FastSet<FileId> = FastSet::default();
+    let mut value_targets: FastSet<FileId> = FastSet::default();
 
     let mut push_edge_local = |to: FileId, spec: Option<&'a str>| {
         if to != from {
-            if let Some(s) = spec.filter(|_| track_specs) {
-                spec_targets.entry(s).or_insert(to);
+            if let Some(s) = spec {
+                if track_specs {
+                    spec_targets.entry(s).or_insert(to);
+                }
+                if has_type_only {
+                    if p.type_only_specs.binary_search_by(|k| k.as_str().cmp(s)).is_ok() {
+                        type_targets.insert(to);
+                    } else {
+                        value_targets.insert(to);
+                    }
+                }
+            } else if has_type_only {
+                value_targets.insert(to);
             }
             if !fr.edges.contains(&(from, to)) {
                 fr.edges.push((from, to));
@@ -263,6 +280,14 @@ fn resolve_file<'a>(
             }
         }
     }
+    if has_type_only {
+        for to in type_targets {
+            if !value_targets.contains(&to) {
+                fr.type_only_edges.push((from, to));
+            }
+        }
+        fr.type_only_edges.sort_unstable();
+    }
     if fr.edges.len() > 1 {
         fr.edges.sort_unstable();
     }
@@ -314,6 +339,7 @@ pub fn resolve_all(inv: &Inventory, parsed: &[FileParse], mappings: &PathMapping
         prev_file = Some(fr.file);
         out.edges.extend(fr.edges);
         out.symbol_edges.extend(fr.symbol_edges);
+        out.type_only_edges.extend(fr.type_only_edges);
         if !fr.externals.is_empty() {
             let mut fe = out.file_externals.get_mut(fr.file);
             for pkg in fr.externals {
@@ -372,10 +398,21 @@ pub fn build_symbol_index(inv: &Inventory, parsed: &[FileParse], res: &Resolutio
         edges.sort();
         edges.dedup();
     }
+    let mut type_only_edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for &(from, to) in &res.type_only_edges {
+        if let (Some(src), Some(dst)) = (inv.files.get(from), inv.files.get(to)) {
+            type_only_edges.entry(src.rel.clone()).or_default().push(dst.rel.clone());
+        }
+    }
+    for row in type_only_edges.values_mut() {
+        row.sort();
+        row.dedup();
+    }
     crate::cache::SymbolIndex {
         version: crate::cache::FORMAT,
         default_exports,
         incoming,
+        type_only_edges,
     }
 }
 
@@ -832,25 +869,56 @@ pub fn stitch_route_includes_with_edges(
         }
     }
 
-    // 2. FastAPI `include_router` / Flask `register_blueprint` prefix mounts (Python).
-    let mut additions: Vec<(usize, Route)> = Vec::new();
+    // 2. Multi-hop FastAPI `include_router` / Flask `register_blueprint` prefix mounts (Python),
+    // including resolving config constant prefixes like `prefix=settings.API_V1_STR`.
+    let py_consts = collect_unique_py_path_consts(parsed);
+    let mut py_mount_adj: Vec<Vec<(Vec<String>, usize)>> = vec![Vec::new(); parsed.len()];
+    let mut has_py_mounts = false;
     for i in 0..parsed.len() {
         if !inv.get(parsed[i].file).language.is_python() || parsed[i].router_mounts.is_empty() {
             continue;
         }
         let from_dir = inv.get(parsed[i].file).dir();
         for mount in &parsed[i].router_mounts {
+            let prefix = if !mount.segments.is_empty() {
+                mount.segments.clone()
+            } else if let Some(cname) = &mount.prefix_const
+                && let Some(resolved) = py_consts.get(cname.as_str())
+            {
+                resolved.clone()
+            } else {
+                continue;
+            };
+            if prefix.is_empty() {
+                continue;
+            }
             let Some(j) = resolve_mounted_router(&parsed[i], &mount.target, from_dir, &roots, &index, &mut buf)
                 .and_then(|tf| by_file.get(&tf).copied())
                 .filter(|&j| inv.get(parsed[j].file).language.is_python())
             else {
                 continue;
             };
-            for route in &parsed[j].routes {
-                let mut segments = mount.segments.clone();
-                segments.extend(route.segments.iter().cloned());
-                additions.push((j, Route { segments, view: route.view.clone() }));
+            py_mount_adj[i].push((prefix, j));
+            has_py_mounts = true;
+        }
+    }
+    let mut additions: Vec<(usize, Route)> = Vec::new();
+    let mut mounted_children: HashSet<usize> = HashSet::new();
+    if has_py_mounts {
+        let base_routes: Vec<Vec<Route>> = parsed.iter().map(|p| p.routes.clone()).collect();
+        let ctx = PyMountCtx { adj: &py_mount_adj, base_routes: &base_routes };
+        let mut state = PyMountState {
+            visited: Vec::new(),
+            out: &mut additions,
+            mounted_children: &mut mounted_children,
+        };
+        for (i, edges) in py_mount_adj.iter().enumerate() {
+            if edges.is_empty() {
+                continue;
             }
+            state.visited.clear();
+            state.visited.push(i);
+            collect_py_mounted_routes(i, 0, &[], &ctx, &mut state);
         }
     }
 
@@ -886,7 +954,7 @@ pub fn stitch_route_includes_with_edges(
                         } else {
                             route.view.clone()
                         };
-                        round_adds.push((j, Route { segments, view }));
+                        round_adds.push((j, Route { segments, view, method: route.method.clone() }));
                     }
                 }
             }
@@ -906,6 +974,75 @@ pub fn stitch_route_includes_with_edges(
         if !parsed[j].routes.contains(&route) {
             parsed[j].routes.push(route);
         }
+    }
+    // Drop redundant shorter unmounted routes on Python files that received a fuller mounted prefix.
+    for j in mounted_children {
+        let fuller: Vec<Route> = parsed[j].routes.clone();
+        parsed[j].routes.retain(|r| {
+            !r.segments.is_empty()
+                && !fuller.iter().any(|other| {
+                    other.view == r.view
+                        && other.method == r.method
+                        && other.segments.len() > r.segments.len()
+                        && other.segments.ends_with(&r.segments)
+                })
+        });
+    }
+}
+
+fn collect_unique_py_path_consts(parsed: &[FileParse]) -> HashMap<&str, Vec<String>> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    let mut vals: HashMap<&str, Vec<String>> = HashMap::new();
+    for p in parsed {
+        for (k, v) in &p.py_path_consts {
+            *counts.entry(k.as_str()).or_default() += 1;
+            vals.entry(k.as_str()).or_insert_with(|| v.clone());
+        }
+    }
+    vals.into_iter().filter(|(k, _)| counts.get(k).copied() == Some(1)).collect()
+}
+
+struct PyMountCtx<'a> {
+    adj: &'a [Vec<(Vec<String>, usize)>],
+    base_routes: &'a [Vec<Route>],
+}
+
+struct PyMountState<'a> {
+    visited: Vec<usize>,
+    out: &'a mut Vec<(usize, Route)>,
+    mounted_children: &'a mut HashSet<usize>,
+}
+
+fn collect_py_mounted_routes(
+    cur: usize,
+    depth: usize,
+    prefix: &[String],
+    ctx: &PyMountCtx<'_>,
+    state: &mut PyMountState<'_>,
+) {
+    if depth >= 6 {
+        return;
+    }
+    for (seg, child) in &ctx.adj[cur] {
+        if state.visited.contains(child) {
+            continue;
+        }
+        let mut next_prefix = prefix.to_vec();
+        next_prefix.extend(seg.iter().cloned());
+        if !ctx.base_routes[*child].is_empty() {
+            state.mounted_children.insert(*child);
+            for route in &ctx.base_routes[*child] {
+                if route.segments.starts_with(&next_prefix) {
+                    continue;
+                }
+                let mut segments = next_prefix.clone();
+                segments.extend(route.segments.iter().cloned());
+                state.out.push((*child, Route { segments, view: route.view.clone(), method: route.method.clone() }));
+            }
+        }
+        state.visited.push(*child);
+        collect_py_mounted_routes(*child, depth + 1, &next_prefix, ctx, state);
+        state.visited.pop();
     }
 }
 
@@ -947,9 +1084,21 @@ fn add_nextjs_file_routes(inv: &Inventory, parsed: &mut [FileParse]) {
         let Some(segs) = nextjs_api_route_segments(&f.rel, p, NEXT_VERBS) else {
             continue;
         };
+        let exported_verbs: Vec<String> = p
+            .symbols
+            .iter()
+            .filter(|s| s.exported && NEXT_VERBS.contains(&s.name.as_str()))
+            .map(|s| s.name.clone())
+            .collect();
+        let method = if exported_verbs.len() == 1 {
+            Some(exported_verbs[0].clone())
+        } else {
+            None
+        };
         let route = Route {
             view: segs.join("/"),
             segments: segs,
+            method,
         };
         if !p.routes.contains(&route) {
             p.routes.push(route);
@@ -1037,7 +1186,7 @@ fn collect_included_routes(
             let mut segments = next_prefix.clone();
             segments.extend(route.segments.iter().cloned());
             if state.existing.insert((segments.clone(), route.view.clone())) {
-                state.out.push(Route { segments, view: route.view.clone() });
+                state.out.push(Route { segments, view: route.view.clone(), method: route.method.clone() });
             }
         }
         state.visited.push(j);
@@ -1260,6 +1409,6 @@ mod tests {
             parsed_py(1, "class TagView:\n    pass\nurlpatterns = [path('tags/', TagView.as_view())]\n"),
         ];
         stitch_route_includes(&inv2, &mut p2, &[]);
-        assert_eq!(p2[0].routes, vec![Route { segments: vec!["api".into(), "tags".into()], view: "TagView".into() }]);
+        assert_eq!(p2[0].routes, vec![Route { segments: vec!["api".into(), "tags".into()], view: "TagView".into(), method: None }]);
     }
 }
