@@ -307,6 +307,29 @@ pub fn import_index(
     resolution_rate: f64,
     unresolved: usize,
 ) -> ImportsIndex {
+    import_index_inner(title, paths, in_edges, resolution_rate, unresolved, true)
+}
+
+/// Builds the import index without initializing the `tiktoken` BPE tokenizer.
+/// Used for index-only CLI runs and MCP auto-rebuilds where `tokens` is unused.
+pub fn import_index_fast(
+    title: &str,
+    paths: &[&str],
+    in_edges: &[Vec<usize>],
+    resolution_rate: f64,
+    unresolved: usize,
+) -> ImportsIndex {
+    import_index_inner(title, paths, in_edges, resolution_rate, unresolved, false)
+}
+
+fn import_index_inner(
+    title: &str,
+    paths: &[&str],
+    in_edges: &[Vec<usize>],
+    resolution_rate: f64,
+    unresolved: usize,
+    with_tokens: bool,
+) -> ImportsIndex {
     let mut lines: Vec<(&str, String)> = Vec::new();
     let mut imports = 0;
     for (f, imps) in in_edges.iter().enumerate() {
@@ -328,7 +351,7 @@ pub fn import_index(
         s.push_str(line);
         s.push('\n');
     }
-    let tokens = count_tokens(&s);
+    let tokens = if with_tokens { count_tokens(&s) } else { 0 };
     ImportsIndex { markdown: s, imports, imported_files: lines.len(), tokens }
 }
 

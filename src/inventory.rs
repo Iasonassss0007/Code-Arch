@@ -216,29 +216,87 @@ fn collect_inner(
 }
 
 pub fn stat_snapshot(root: &Path) -> Result<StatSnapshot> {
+    use std::sync::Mutex;
+
     let root = canonical_root(root)?;
-    let (mut sources, mut configs, mut tsconfigs, mut local_packages) = (HashMap::new(), HashMap::new(), Vec::new(), HashMap::new());
-    for entry in build_walker(&root).flatten() {
-        if entry.file_type().is_some_and(|t| t.is_dir()) {
-            continue;
-        }
-        let abs = entry.path();
-        let (Ok(rel_p), Ok(meta)) = (abs.strip_prefix(&root), entry.metadata()) else { continue };
-        let rel = rel_p.to_string_lossy().replace('\\', "/");
-        let sig = (mtime_ns(&meta).unwrap_or(0), meta.len());
-        record_config(abs, &rel, sig, &mut configs, &mut tsconfigs, &mut local_packages);
-        if Language::from_path(abs).is_some() && meta.len() <= MAX_SOURCE_BYTES {
-            sources.insert(rel, sig);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    struct Merged {
+        sources: HashMap<String, (u64, u64)>,
+        configs: HashMap<String, (u64, u64)>,
+        tsconfigs: Vec<PathBuf>,
+        local_packages: HashMap<String, String>,
+    }
+    let merged = Mutex::new(Merged {
+        sources: HashMap::new(),
+        configs: HashMap::new(),
+        tsconfigs: Vec::new(),
+        local_packages: HashMap::new(),
+    });
+    struct Local<'a> {
+        root: &'a Path,
+        merged: &'a Mutex<Merged>,
+        sources: HashMap<String, (u64, u64)>,
+        configs: HashMap<String, (u64, u64)>,
+        tsconfigs: Vec<PathBuf>,
+        local_packages: HashMap<String, String>,
+    }
+    impl Drop for Local<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut g) = self.merged.lock() {
+                g.sources.extend(self.sources.drain());
+                g.configs.extend(self.configs.drain());
+                g.tsconfigs.append(&mut self.tsconfigs);
+                g.local_packages.extend(self.local_packages.drain());
+            }
         }
     }
-    expand_tsconfig_extends(&root, &tsconfigs, &local_packages, &mut configs);
-    Ok(StatSnapshot { sources, configs })
+
+    let mut builder = make_walk_builder(&root);
+    builder.threads(threads).build_parallel().run(|| {
+        let mut local = Local {
+            root: &root,
+            merged: &merged,
+            sources: HashMap::new(),
+            configs: HashMap::new(),
+            tsconfigs: Vec::new(),
+            local_packages: HashMap::new(),
+        };
+        Box::new(move |res| {
+            if let Ok(entry) = res
+                && !entry.file_type().is_some_and(|t| t.is_dir())
+            {
+                let abs = entry.path();
+                if let (Ok(rel_p), Ok(meta)) = (abs.strip_prefix(local.root), entry.metadata()) {
+                    let rel = rel_p.to_string_lossy().replace('\\', "/");
+                    let sig = (mtime_ns(&meta).unwrap_or(0), meta.len());
+                    record_config(
+                        abs,
+                        &rel,
+                        sig,
+                        &mut local.configs,
+                        &mut local.tsconfigs,
+                        &mut local.local_packages,
+                    );
+                    if Language::from_path(abs).is_some() && meta.len() <= MAX_SOURCE_BYTES {
+                        local.sources.insert(rel, sig);
+                    }
+                }
+            }
+            ignore::WalkState::Continue
+        })
+    });
+
+    let mut out = merged.into_inner().unwrap_or_else(|e| e.into_inner());
+    out.tsconfigs.sort();
+    expand_tsconfig_extends(&root, &out.tsconfigs, &out.local_packages, &mut out.configs);
+    Ok(StatSnapshot { sources: out.sources, configs: out.configs })
 }
 
-fn build_walker(root: &Path) -> ignore::Walk {
+fn make_walk_builder(root: &Path) -> WalkBuilder {
     let workspaces: Vec<String> = crate::profile::workspace_patterns(root).into_iter().filter(|p| !p.starts_with('!')).collect();
     let walk_root = root.to_path_buf();
-    WalkBuilder::new(root)
+    let mut builder = WalkBuilder::new(root);
+    builder
         .hidden(true)
         .git_ignore(true)
         .git_global(false)
@@ -253,8 +311,12 @@ fn build_walker(root: &Path) -> ignore::Walk {
             };
             (!VENDOR_DIRS.contains(&name.as_ref()) || (name != "node_modules" && workspace()))
                 && !(is_dir && (e.path().join("pyvenv.cfg").is_file() || e.path().join("conda-meta").is_dir()))
-        })
-        .build()
+        });
+    builder
+}
+
+fn build_walker(root: &Path) -> ignore::Walk {
+    make_walk_builder(root).build()
 }
 
 fn mtime_ns(meta: &std::fs::Metadata) -> Option<u64> {

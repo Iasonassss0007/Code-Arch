@@ -206,17 +206,18 @@ impl Server {
         let Some(path) = args.get("path").and_then(|p| p.as_str()) else {
             return tool_error(id, &format!("{name} needs a 'path' string argument"));
         };
-        let depth = if name == "importers" {
-            match args.get("depth") {
-                None | Some(serde_json::Value::Null) => None,
-                Some(serde_json::Value::Number(n)) => match n.as_u64().filter(|&d| d >= 1) {
-                    Some(d) => Some(d as usize),
-                    None => return tool_error(id, "importers 'depth' must be a positive integer (>= 1)"),
-                },
-                _ => return tool_error(id, "importers 'depth' must be a positive integer (>= 1)"),
-            }
+        let (depth, limit) = if name == "importers" {
+            let depth = match parse_positive_usize(args.get("depth"), "importers 'depth'") {
+                Ok(v) => v,
+                Err(msg) => return tool_error(id, &msg),
+            };
+            let limit = match parse_positive_usize(args.get("limit"), "importers 'limit'") {
+                Ok(v) => v,
+                Err(msg) => return tool_error(id, &msg),
+            };
+            (depth, limit)
         } else {
-            None
+            (None, None)
         };
         let (repo, dir) = self.resolve_context(args, Some(path));
         let target = match query::normalize_target(&repo, path) {
@@ -231,7 +232,7 @@ impl Server {
         let outcome = if name == "deps" {
             query::answer_deps(&loaded.reverse, Some(&loaded.forward), &loaded.analyzed, &target, fresh)
         } else {
-            query::answer_importers(&loaded.reverse, &loaded.analyzed, &target, depth, fresh)
+            query::answer_importers_limited(&loaded.reverse, &loaded.analyzed, &target, depth, limit, fresh)
         };
         reply_outcome(id, outcome)
     }
@@ -279,13 +280,13 @@ impl Server {
         if raw_paths.is_some() && base.is_some() {
             return tool_error(id, "impact takes either 'paths' or 'base', not both");
         }
-        let depth = match args.get("depth") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(serde_json::Value::Number(n)) => match n.as_u64().filter(|&d| d >= 1) {
-                Some(d) => Some(d as usize),
-                None => return tool_error(id, "impact 'depth' must be a positive integer (>= 1)"),
-            },
-            _ => return tool_error(id, "impact 'depth' must be a positive integer (>= 1)"),
+        let depth = match parse_positive_usize(args.get("depth"), "impact 'depth'") {
+            Ok(v) => v,
+            Err(msg) => return tool_error(id, &msg),
+        };
+        let limit = match parse_positive_usize(args.get("limit"), "impact 'limit'") {
+            Ok(v) => v,
+            Err(msg) => return tool_error(id, &msg),
         };
         let tests_only = match args.get("tests_only") {
             None | Some(serde_json::Value::Null) => false,
@@ -321,9 +322,21 @@ impl Server {
         let req = query::ImpactQuery {
             changed: &changed,
             depth,
+            limit,
             tests_only,
         };
         reply_outcome(id, query::answer_impact(&loaded.reverse, routes.as_deref(), &req, fresh))
+    }
+}
+
+fn parse_positive_usize(val: Option<&serde_json::Value>, label: &str) -> Result<Option<usize>, String> {
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n)) => match n.as_u64().filter(|&d| d >= 1) {
+            Some(d) => Ok(Some(d as usize)),
+            None => Err(format!("{label} must be a positive integer (>= 1)")),
+        },
+        _ => Err(format!("{label} must be a positive integer (>= 1)")),
     }
 }
 
@@ -363,6 +376,7 @@ fn tools_list() -> serde_json::Value {
                     "properties": {
                         "path": file_prop,
                         "depth": {"type": "integer", "minimum": 1, "description": "Deepest import hop to report."},
+                        "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of importers to return."},
                         "repo": repo_prop
                     },
                     "required": ["path"]
@@ -406,6 +420,7 @@ fn tools_list() -> serde_json::Value {
                         },
                         "base": {"type": "string", "description": "Optional git ref (e.g. 'main') to diff against instead of working-tree changes."},
                         "depth": {"type": "integer", "minimum": 1, "description": "Deepest dependency hop to report."},
+                        "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of affected source/test entries to return per list."},
                         "tests_only": {"type": "boolean", "description": "Return only affected test files."},
                         "repo": repo_prop
                     }
@@ -751,6 +766,8 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"impact","arguments":{"paths":["src/views.py"],"tests_only":true}}}"#,
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"impact","arguments":{"paths":["src/a.ts"],"base":"main"}}}"#,
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"impact","arguments":{"paths":["src/a.ts"],"depth":0}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"importers","arguments":{"path":"src/a.ts","limit":1}}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"importers","arguments":{"path":"src/a.ts","limit":0}}}"#,
         ]);
         let full: serde_json::Value = serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(full["affected_source"], serde_json::json!([{"path": "src/b.ts", "depth": 1}]));
@@ -761,6 +778,11 @@ mod tests {
         assert_eq!(xlang_tests["affected_tests"], serde_json::json!([{"path": "ui/tag.spec.ts", "depth": 2}]));
         assert_eq!(replies[2]["result"]["isError"], true);
         assert_eq!(replies[3]["result"]["isError"], true);
+        let limited: serde_json::Value = serde_json::from_str(replies[4]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(limited["importers"], serde_json::json!([{"path": "src/b.ts", "depth": 1}]));
+        assert_eq!(limited["total"], 2);
+        assert_eq!(limited["truncated"], true);
+        assert_eq!(replies[5]["result"]["isError"], true);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -904,3 +904,34 @@ fn nextjs_app_router_and_nestjs_controller_routes_connect() {
     let nest_val: serde_json::Value = serde_json::from_slice(&nest.stdout).expect("nest json");
     assert_eq!(json_callers(&nest_val), vec!["components/checkout.ts"]);
 }
+
+#[test]
+fn importers_and_impact_limit_caps_output_and_preserves_tests_only_stdout() {
+    let scratch = Scratch::new("limit-cap");
+    write_file(&scratch.path.join("src/core.ts"), "export const x = 1;\n");
+    write_file(&scratch.path.join("src/a.ts"), "import { x } from './core'; export const a = x;\n");
+    write_file(&scratch.path.join("src/b.ts"), "import { x } from './core'; export const b = x;\n");
+    write_file(&scratch.path.join("src/a.test.ts"), "import { a } from './a'; export const t1 = a;\n");
+    write_file(&scratch.path.join("src/b.test.ts"), "import { b } from './b'; export const t2 = b;\n");
+    index(&scratch.path);
+
+    let imp = query(&scratch.path, &["importers", "src/core.ts", "--limit", "1", "--json"]);
+    assert_eq!(imp.status.code(), Some(0), "importers limit: {}", stderr_text(&imp));
+    let imp_val: serde_json::Value = serde_json::from_slice(&imp.stdout).expect("importers limit json");
+    assert_eq!(imp_val["importers"].as_array().expect("importers array").len(), 1);
+    assert_eq!(imp_val["total"], 4);
+    assert_eq!(imp_val["truncated"], true);
+
+    let impact_json = query(&scratch.path, &["impact", "src/core.ts", "--limit", "1", "--json"]);
+    assert_eq!(impact_json.status.code(), Some(0), "impact limit json: {}", stderr_text(&impact_json));
+    let val: serde_json::Value = serde_json::from_slice(&impact_json.stdout).expect("impact limit json");
+    assert_eq!(val["affected_source"].as_array().expect("source array").len(), 1);
+    assert_eq!(val["affected_tests"].as_array().expect("tests array").len(), 1);
+    assert_eq!(val["total_source"], 2);
+    assert_eq!(val["total_tests"], 2);
+    assert_eq!(val["truncated"], true);
+
+    let impact_tests = query(&scratch.path, &["impact", "src/core.ts", "--limit", "1", "--tests-only"]);
+    assert_eq!(impact_tests.status.code(), Some(0), "impact limit tests-only: {}", stderr_text(&impact_tests));
+    assert_eq!(impact_tests.stdout, b"src/a.test.ts\n");
+}

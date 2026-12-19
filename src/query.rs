@@ -561,11 +561,38 @@ pub fn answer_importers(
     depth: Option<usize>,
     fresh: Freshness,
 ) -> LookupOutcome {
-    let hits = importers(index, target, depth);
+    answer_importers_limited(index, analyzed, target, depth, None, fresh)
+}
+
+pub fn answer_importers_limited(
+    index: &ImportMap,
+    analyzed: &BTreeSet<String>,
+    target: &str,
+    depth: Option<usize>,
+    limit: Option<usize>,
+    fresh: Freshness,
+) -> LookupOutcome {
+    let mut hits = importers(index, target, depth);
+    let total = hits.len();
+    let truncated = limit.is_some_and(|cap| hits.len() > cap);
+    if let Some(cap) = limit {
+        hits.truncate(cap);
+    }
     let fj = fresh.to_json();
-    let json = importers_json_with(target, &hits, &fj);
-    let miss = hits.is_empty().then(|| importers_miss_with(index, analyzed, target, fresh.is_stale()));
-    let text = if miss.is_some() { String::new() } else { importers_text(&hits) };
+    let json = if truncated {
+        let items: Vec<_> = hits.iter().map(|(p, d)| serde_json::json!({"path": p, "depth": d})).collect();
+        with_freshness(
+            serde_json::json!({"target": target, "importers": items, "total": total, "truncated": true}),
+            Some(&fj),
+        )
+    } else {
+        importers_json_with(target, &hits, &fj)
+    };
+    let miss = (total == 0).then(|| importers_miss_with(index, analyzed, target, fresh.is_stale()));
+    let mut text = if miss.is_some() { String::new() } else { importers_text(&hits) };
+    if truncated {
+        text.push_str(&format!("... and {} more ({total} total)\n", total - hits.len()));
+    }
     LookupOutcome { freshness: fresh, text, json, miss }
 }
 
@@ -785,6 +812,7 @@ pub fn impact_json_with(report: &ImpactReport, tests_only: bool, fresh: &serde_j
 pub struct ImpactQuery<'a> {
     pub changed: &'a [String],
     pub depth: Option<usize>,
+    pub limit: Option<usize>,
     pub tests_only: bool,
 }
 
@@ -794,13 +822,36 @@ pub fn answer_impact(
     req: &ImpactQuery<'_>,
     fresh: Freshness,
 ) -> LookupOutcome {
-    let report = compute_impact(index, routes, req.changed, req.depth);
+    let mut report = compute_impact(index, routes, req.changed, req.depth);
+    let total_source = report.affected_source.len();
+    let total_tests = report.affected_tests.len();
+    let src_truncated = !req.tests_only && req.limit.is_some_and(|cap| total_source > cap);
+    let tests_truncated = req.limit.is_some_and(|cap| total_tests > cap);
+    if let Some(cap) = req.limit {
+        report.affected_source.truncate(cap);
+        report.affected_tests.truncate(cap);
+    }
     let fj = fresh.to_json();
-    let json = impact_json_with(&report, req.tests_only, &fj);
-    let empty = if req.tests_only {
-        report.affected_tests.is_empty()
+    let json = if src_truncated || tests_truncated {
+        let mut val: serde_json::Value =
+            serde_json::from_str(&impact_json_with(&report, req.tests_only, &fj)).unwrap_or_default();
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("truncated".into(), serde_json::json!(true));
+            if src_truncated {
+                obj.insert("total_source".into(), serde_json::json!(total_source));
+            }
+            if tests_truncated {
+                obj.insert("total_tests".into(), serde_json::json!(total_tests));
+            }
+        }
+        val.to_string()
     } else {
-        report.affected_source.is_empty() && report.affected_tests.is_empty() && report.affected_routes.is_empty()
+        impact_json_with(&report, req.tests_only, &fj)
+    };
+    let empty = if req.tests_only {
+        total_tests == 0
+    } else {
+        total_source == 0 && total_tests == 0 && report.affected_routes.is_empty()
     };
     let miss = empty.then(|| {
         let noun = if req.tests_only { "affected tests" } else { "affected files or tests" };
@@ -811,7 +862,44 @@ pub fn answer_impact(
             format!("no {noun} for {} changed file(s){tail}", report.changed.len())
         }
     });
-    let text = if miss.is_some() { String::new() } else { impact_text(&report, req.tests_only) };
+    let text = if miss.is_some() {
+        String::new()
+    } else if req.tests_only {
+        impact_text(&report, true)
+    } else {
+        let mut out = String::new();
+        if !report.affected_source.is_empty() {
+            out.push_str("Source:\n");
+            for (p, d) in &report.affected_source {
+                out.push_str(&format!("  {d}  {p}\n"));
+            }
+            if src_truncated {
+                out.push_str(&format!("  ... and {} more ({total_source} total)\n", total_source - report.affected_source.len()));
+            }
+        }
+        if !report.affected_tests.is_empty() {
+            out.push_str("Tests:\n");
+            for (p, d) in &report.affected_tests {
+                out.push_str(&format!("  {d}  {p}\n"));
+            }
+            if tests_truncated {
+                out.push_str(&format!("  ... and {} more ({total_tests} total)\n", total_tests - report.affected_tests.len()));
+            }
+        }
+        if !report.affected_routes.is_empty() {
+            out.push_str("Routes:\n");
+            for r in &report.affected_routes {
+                out.push_str(&format!(
+                    "  {}  {}  (routes: {})  -> {}\n",
+                    r.view,
+                    r.file,
+                    r.routes.join(", "),
+                    r.callers.join(", ")
+                ));
+            }
+        }
+        out
+    };
     LookupOutcome { freshness: fresh, text, json, miss }
 }
 
@@ -822,6 +910,7 @@ pub fn run_file_lookup(
     file: &str,
     refresh: bool,
     depth: Option<usize>,
+    limit: Option<usize>,
     is_deps: bool,
 ) -> Result<LookupOutcome, (String, Option<String>)> {
     let target = normalize_target(repo, file).map_err(|e| (e, None))?;
@@ -833,7 +922,7 @@ pub fn run_file_lookup(
     Ok(if is_deps {
         answer_deps(&index, None, &analyzed, &target, fresh)
     } else {
-        answer_importers(&index, &analyzed, &target, depth, fresh)
+        answer_importers_limited(&index, &analyzed, &target, depth, limit, fresh)
     })
 }
 
@@ -1047,5 +1136,88 @@ mod tests {
 
         let missing = index_text(Path::new("nonexistent-codearch-dir"), "imports.md", ".").unwrap_err();
         assert!(missing.contains("pass --refresh or run codearch . first"), "unexpected error: {missing}");
+    }
+
+    #[test]
+    fn importers_and_impact_limit_truncates_deterministically() {
+        let imports = parse_imports(
+            "src/core.ts ← src/a.ts, src/b.ts, src/c.ts, src/a.test.ts, src/b.test.ts\n",
+        );
+        let analyzed: BTreeSet<String> = [
+            "src/core.ts",
+            "src/a.ts",
+            "src/b.ts",
+            "src/c.ts",
+            "src/a.test.ts",
+            "src/b.test.ts",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        let fresh = || Freshness {
+            state: crate::freshness::State::Fresh,
+            index_age_minutes: Some(0),
+            changed_count: 0,
+            changed: Vec::new(),
+            refreshed: false,
+            refresh_error: None,
+        };
+
+        let imp_out = answer_importers_limited(
+            &imports,
+            &analyzed,
+            "src/core.ts",
+            None,
+            Some(2),
+            fresh(),
+        );
+        assert!(imp_out.miss.is_none());
+        assert!(imp_out.text.contains("... and 3 more (5 total)"));
+        let imp_val: serde_json::Value = serde_json::from_str(&imp_out.json).unwrap();
+        assert_eq!(imp_val["importers"].as_array().unwrap().len(), 2);
+        assert_eq!(imp_val["total"], 5);
+        assert_eq!(imp_val["truncated"], true);
+
+        let full_imp = answer_importers_limited(
+            &imports,
+            &analyzed,
+            "src/core.ts",
+            None,
+            Some(10),
+            fresh(),
+        );
+        let full_val: serde_json::Value = serde_json::from_str(&full_imp.json).unwrap();
+        assert!(full_val.get("truncated").is_none());
+        assert!(full_val.get("total").is_none());
+
+        let changed = vec!["src/core.ts".to_string()];
+        let impact_out = answer_impact(
+            &imports,
+            None,
+            &ImpactQuery { changed: &changed, depth: None, limit: Some(1), tests_only: false },
+            fresh(),
+        );
+        assert!(impact_out.text.contains("... and 2 more (3 total)"));
+        assert!(impact_out.text.contains("... and 1 more (2 total)"));
+        let impact_val: serde_json::Value = serde_json::from_str(&impact_out.json).unwrap();
+        assert_eq!(impact_val["affected_source"].as_array().unwrap().len(), 1);
+        assert_eq!(impact_val["affected_tests"].as_array().unwrap().len(), 1);
+        assert_eq!(impact_val["truncated"], true);
+        assert_eq!(impact_val["total_source"], 3);
+        assert_eq!(impact_val["total_tests"], 2);
+
+        // --tests-only stdout must stay pure file paths even when truncated.
+        let tests_only = answer_impact(
+            &imports,
+            None,
+            &ImpactQuery { changed: &changed, depth: None, limit: Some(1), tests_only: true },
+            fresh(),
+        );
+        assert_eq!(tests_only.text, "src/a.test.ts\n");
+        let to_val: serde_json::Value = serde_json::from_str(&tests_only.json).unwrap();
+        assert_eq!(to_val["truncated"], true);
+        assert_eq!(to_val["total_tests"], 2);
+        assert!(to_val.get("total_source").is_none());
     }
 }

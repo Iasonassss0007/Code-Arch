@@ -244,6 +244,7 @@ fn verify_synthetic_scale(total_files: usize) -> Result<CorpusMetrics> {
         bail!("synthetic-{total_files}: unexpected query miss on known targets");
     }
 
+    let imports_tokens = if rep.imports_tokens > 0 { rep.imports_tokens } else { render::count_tokens(&imports_md) };
     Ok(CorpusMetrics {
         name: format!("synthetic-{total_files}"),
         files: rep.files,
@@ -251,7 +252,7 @@ fn verify_synthetic_scale(total_files: usize) -> Result<CorpusMetrics> {
         unresolved: rep.unresolved,
         import_edges: rep.import_edges,
         route_views: rep.route_views,
-        imports_tokens: rep.imports_tokens,
+        imports_tokens,
         routes_tokens,
         map_tokens: None,
         index_ms,
@@ -272,7 +273,7 @@ fn tool_payload(reply: &Value) -> Result<Value> {
     let text = reply["result"]["content"][0]["text"]
         .as_str()
         .with_context(|| format!("missing tool content text in {reply}"))?;
-    Ok(serde_json::from_str(text)?)
+    serde_json::from_str(text).with_context(|| format!("non-JSON tool payload: {text}"))
 }
 
 fn verify_mcp_live() -> Result<McpCheck> {
@@ -365,12 +366,18 @@ fn verify_mcp_live() -> Result<McpCheck> {
         h.join().map_err(|_| anyhow::anyhow!("concurrent MCP worker panicked"))??;
     }
 
-    // If the compiled codearch binary exists beside target/{profile}/examples, verify real stdio framing too.
+    // If a freshly compiled codearch binary exists beside target/{profile}/examples, verify real stdio framing too.
     let bin_name = if cfg!(windows) { "codearch.exe" } else { "codearch" };
+    let self_mtime = std::env::current_exe().ok().and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
     let maybe_bin = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent()?.parent().map(|d| d.join(bin_name)))
-        .filter(|p| p.is_file());
+        .filter(|p| {
+            p.is_file()
+                && self_mtime.is_none_or(|em| {
+                    std::fs::metadata(p).ok().and_then(|m| m.modified().ok()).is_some_and(|bm| bm + std::time::Duration::from_secs(60) >= em)
+                })
+        });
     let binary_stdio_checked = if let Some(bin) = maybe_bin {
         use std::io::Write;
         let mut child = Command::new(&bin)

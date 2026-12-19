@@ -136,6 +136,7 @@ fn import_index_and_hubs(
     inv: &inventory::Inventory,
     profile: &profile::Profile,
     res: &resolve::Resolution,
+    with_map: bool,
 ) -> (render::ImportsIndex, Vec<(String, usize)>) {
     let paths: Vec<&str> = inv.files.iter().map(|f| f.rel.as_str()).collect();
     let mut import_in = vec![Vec::new(); inv.len()];
@@ -148,9 +149,15 @@ fn import_index_and_hubs(
         row.sort_unstable();
         row.dedup();
     }
-    let imports = render::import_index(&render::map_title(profile, inv), &paths, &import_in, res.resolution_rate, res.unresolved.len());
-    let hubs = render::import_hubs(&paths, &import_in, render::IMPORT_HUBS);
-    (imports, hubs)
+    let title = render::map_title(profile, inv);
+    if with_map {
+        let imports = render::import_index(&title, &paths, &import_in, res.resolution_rate, res.unresolved.len());
+        let hubs = render::import_hubs(&paths, &import_in, render::IMPORT_HUBS);
+        (imports, hubs)
+    } else {
+        let imports = render::import_index_fast(&title, &paths, &import_in, res.resolution_rate, res.unresolved.len());
+        (imports, Vec::new())
+    }
 }
 
 fn write_indexes(
@@ -205,7 +212,7 @@ pub fn run(opts: &Options) -> Result<RunReport> {
     let contracts = contract::join(&inv, &parsed);
     let semantic_contracts = contract::semantic_join(&inv, &parsed);
     let route_links = contract::route_join_with_imports(&inv, &parsed, &res.edges);
-    let (imports, hubs) = import_index_and_hubs(&inv, &profile, &res);
+    let (imports, hubs) = import_index_and_hubs(&inv, &profile, &res, opts.map);
 
     let mut report = RunReport {
         files: inv.len(),
