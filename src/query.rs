@@ -708,7 +708,27 @@ pub fn answer_symbol_importers(input: &SymbolImportersInput<'_>, fresh: Freshnes
             not_in_index_with(input.index, input.analyzed, input.target)
         } else {
             let tail = if fresh.is_stale() { ", or the index is stale" } else { "" };
-            format!("no importers of symbol '{}' from '{}'{}", input.symbol, input.target, tail)
+            let mut known: BTreeSet<&str> = BTreeSet::new();
+            if let Some(edges) = input.symbols.incoming.get(input.target) {
+                for e in edges {
+                    if e.imported != "*" {
+                        known.insert(e.imported.as_str());
+                    }
+                }
+            }
+            if let Some(def) = input.symbols.default_exports.get(input.target) {
+                known.insert(def.as_str());
+            }
+            let hint = if known.is_empty() {
+                String::new()
+            } else {
+                let sample: Vec<&str> = known.into_iter().take(10).collect();
+                format!("; imported symbols: {}", sample.join(", "))
+            };
+            format!("no importers of symbol '{}' from '{}'{} {hint}", input.symbol, input.target, tail)
+                .replace(" ;", ";")
+                .trim_end()
+                .to_string()
         }
     });
     let mut text = if miss.is_some() { String::new() } else { importers_text(&hits) };
@@ -725,13 +745,39 @@ pub fn answer_deps(
     target: &str,
     fresh: Freshness,
 ) -> LookupOutcome {
-    let hits = forward
+    answer_deps_limited(index, forward, analyzed, target, None, fresh)
+}
+
+pub fn answer_deps_limited(
+    index: &ImportMap,
+    forward: Option<&ImportMap>,
+    analyzed: &BTreeSet<String>,
+    target: &str,
+    limit: Option<usize>,
+    fresh: Freshness,
+) -> LookupOutcome {
+    let mut hits = forward
         .map(|f| f.get(target).cloned().unwrap_or_default())
         .unwrap_or_else(|| deps(index, target));
+    let total = hits.len();
+    let truncated = limit.is_some_and(|cap| hits.len() > cap);
+    if let Some(cap) = limit {
+        hits.truncate(cap);
+    }
     let fj = fresh.to_json();
-    let json = deps_json_with(target, &hits, &fj);
-    let miss = hits.is_empty().then(|| deps_miss_with(index, analyzed, target));
-    let text = if miss.is_some() { String::new() } else { deps_text(&hits) };
+    let json = if truncated {
+        with_freshness(
+            serde_json::json!({"file": target, "deps": hits, "total": total, "truncated": true}),
+            Some(&fj),
+        )
+    } else {
+        deps_json_with(target, &hits, &fj)
+    };
+    let miss = (total == 0).then(|| deps_miss_with(index, analyzed, target));
+    let mut text = if miss.is_some() { String::new() } else { deps_text(&hits) };
+    if truncated {
+        text.push_str(&format!("... and {} more ({total} total)\n", total - hits.len()));
+    }
     LookupOutcome { freshness: fresh, text, json, miss }
 }
 
@@ -741,23 +787,71 @@ pub fn answer_callers(
     target: CallersTarget<'_>,
     fresh: Freshness,
 ) -> LookupOutcome {
+    answer_callers_limited(routes, imports, target, None, fresh)
+}
+
+pub fn answer_callers_limited(
+    routes: &RouteMap,
+    imports: Option<&ImportMap>,
+    target: CallersTarget<'_>,
+    limit: Option<usize>,
+    fresh: Freshness,
+) -> LookupOutcome {
     let fj = fresh.to_json();
     match target {
         CallersTarget::Path(raw) => {
             let norm = normalize_route_path(raw);
-            let matches = callers_for_path(routes, raw);
-            let miss = matches.is_empty().then(|| callers_path_miss(routes, raw, fresh.is_stale()));
+            let mut matches = callers_for_path(routes, raw);
+            let total = matches.len();
+            let truncated = limit.is_some_and(|cap| matches.len() > cap);
+            if let Some(cap) = limit {
+                matches.truncate(cap);
+            }
+            let miss = (total == 0).then(|| callers_path_miss(routes, raw, fresh.is_stale()));
             let eff_imp = if miss.is_some() { None } else { imports };
-            let json = callers_path_json_with(&norm, &matches, eff_imp, &fj);
-            let text = if miss.is_some() { String::new() } else { callers_path_text(&matches, eff_imp) };
+            let json = if truncated {
+                let mut val: serde_json::Value =
+                    serde_json::from_str(&callers_path_json_with(&norm, &matches, eff_imp, &fj))
+                        .unwrap_or_default();
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("total".into(), serde_json::json!(total));
+                    obj.insert("truncated".into(), serde_json::json!(true));
+                }
+                val.to_string()
+            } else {
+                callers_path_json_with(&norm, &matches, eff_imp, &fj)
+            };
+            let mut text = if miss.is_some() { String::new() } else { callers_path_text(&matches, eff_imp) };
+            if truncated {
+                text.push_str(&format!("... and {} more ({total} total)\n", total - matches.len()));
+            }
             LookupOutcome { freshness: fresh, text, json, miss }
         }
         CallersTarget::View(view) => {
-            let matches = routes.get(view).cloned().unwrap_or_default();
-            let miss = matches.is_empty().then(|| callers_miss(routes, view, fresh.is_stale()));
+            let mut matches = routes.get(view).cloned().unwrap_or_default();
+            let total = matches.len();
+            let truncated = limit.is_some_and(|cap| matches.len() > cap);
+            if let Some(cap) = limit {
+                matches.truncate(cap);
+            }
+            let miss = (total == 0).then(|| callers_miss(routes, view, fresh.is_stale()));
             let eff_imp = if miss.is_some() { None } else { imports };
-            let json = callers_json_with(view, &matches, eff_imp, &fj);
-            let text = if miss.is_some() { String::new() } else { callers_text(&matches, eff_imp) };
+            let json = if truncated {
+                let mut val: serde_json::Value =
+                    serde_json::from_str(&callers_json_with(view, &matches, eff_imp, &fj))
+                        .unwrap_or_default();
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("total".into(), serde_json::json!(total));
+                    obj.insert("truncated".into(), serde_json::json!(true));
+                }
+                val.to_string()
+            } else {
+                callers_json_with(view, &matches, eff_imp, &fj)
+            };
+            let mut text = if miss.is_some() { String::new() } else { callers_text(&matches, eff_imp) };
+            if truncated {
+                text.push_str(&format!("... and {} more ({total} total)\n", total - matches.len()));
+            }
             LookupOutcome { freshness: fresh, text, json, miss }
         }
     }
@@ -1047,7 +1141,7 @@ pub fn run_file_lookup(
     let index = parse_imports(&text);
     let analyzed = analyzed_paths(dir);
     if is_deps {
-        return Ok(answer_deps(&index, None, &analyzed, &target, fresh));
+        return Ok(answer_deps_limited(&index, None, &analyzed, &target, opts.limit, fresh));
     }
     if let Some(symbol) = opts.symbol {
         let symbols = crate::cache::SymbolIndex::load(dir).ok_or_else(|| {
@@ -1451,5 +1545,38 @@ mod tests {
         let named_def_hits = symbol_importers(&symbols, "src/Button.tsx", "Button", None);
         assert!(named_def_hits.iter().any(|(p, d)| p == "src/DirectBtn.tsx" && *d == 1));
         assert!(named_def_hits.iter().any(|(p, d)| p == "src/Page.tsx" && *d == 2));
+
+        // Symbol miss on an indexed file lists actually-imported symbols so agents recover in 1 turn.
+        let mut named_only = symbols.clone();
+        named_only.incoming.insert(
+            "src/auth/only_named.ts".into(),
+            vec![
+                SymbolEdge { from: "src/a.ts".into(), imported: "signToken".into(), exported: None },
+                SymbolEdge { from: "src/b.ts".into(), imported: "verifyToken".into(), exported: None },
+            ],
+        );
+        let index = parse_imports("src/auth/only_named.ts ← src/a.ts, src/b.ts\n");
+        let fresh = Freshness {
+            state: crate::freshness::State::Fresh,
+            index_age_minutes: Some(0),
+            changed_count: 0,
+            changed: Vec::new(),
+            refreshed: false,
+            refresh_error: None,
+        };
+        let miss = answer_symbol_importers(
+            &SymbolImportersInput {
+                index: &index,
+                symbols: &named_only,
+                analyzed: &BTreeSet::new(),
+                target: "src/auth/only_named.ts",
+                symbol: "signTokn",
+                depth: None,
+                limit: None,
+            },
+            fresh,
+        );
+        let msg = miss.miss.expect("miss expected");
+        assert!(msg.contains("imported symbols: signToken, verifyToken"), "got: {msg}");
     }
 }

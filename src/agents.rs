@@ -21,20 +21,21 @@ pub fn block(has_routes: bool) -> String {
         START,
         "## Code lookups (codearch)",
         "",
-        "Prefer the `codearch` MCP tools (`importers`, `deps`, `route_callers`, `impact`) when connected (`codearch mcp` refreshes automatically). CLI fallback:",
+        "Prefer `codearch` MCP tools (`importers`, `deps`, `route_callers`, `impact`, `cycles`, `check`; auto-refreshes via `codearch mcp`). CLI fallback (add `--refresh --json`, `--limit N` to cap output):",
         "",
-        "- `codearch importers <file> [--depth N] [--json]`: files importing `<file>`, directly or transitively.",
-        "- `codearch deps <file> [--json]`: first-party files imported by `<file>`.",
-        "- `codearch impact [files... | --diff] [--tests-only] [--json]`: affected source, tests, and routes for changed files.",
+        "- `codearch importers <file> [--symbol <Name>] [--depth N] [--limit N] [--json]`",
+        "- `codearch deps <file> [--limit N] [--json]`",
+        "- `codearch impact [files... | --diff] [--tests-only] [--limit N] [--json]`",
+        "- `codearch cycles [file] [--limit N] [--json]` / `codearch check [--config .codearch.toml] [--json]`",
     ];
     if has_routes {
         lines.push(
-            "- `codearch callers <View> [--json]` or `codearch callers --path <route> [--json]`: frontend files requesting that backend route, each with its direct importers.",
+            "- `codearch callers <View> | --path <route> [--limit N] [--json]`",
         );
     }
     lines.extend([
         "",
-        "Each answer reports whether the index is fresh. If it says stale or unknown, pass `--refresh` or run `codearch` and ask again.",
+        "If freshness is stale or unknown, pass `--refresh` or run `codearch`.",
         END,
     ]);
     lines.join("\n")
@@ -88,17 +89,19 @@ mod tests {
     #[test]
     fn block_tells_agents_to_act_on_freshness() {
         let text = block(false);
-        assert!(text.contains("whether the index is fresh"));
+        assert!(text.contains("freshness"));
         assert!(text.contains("stale or unknown"));
     }
 
     #[test]
     fn block_stays_short() {
         let words = block(true).split_whitespace().count();
-        assert!(words < 140, "{words} words");
+        assert!(words < 110, "{words} words");
         let text = block(false);
-        assert!(text.contains("[--depth N] [--json]"));
+        assert!(text.contains("[--symbol <Name>] [--depth N] [--limit N] [--json]"));
         assert!(text.contains("`codearch deps <file>"));
+        assert!(text.contains("`codearch cycles"));
+        assert!(text.contains("`codearch check"));
         assert!(text.contains("`--refresh`"));
         assert!(text.contains("`codearch mcp`"));
         assert!(!text.contains("codearch callers"));

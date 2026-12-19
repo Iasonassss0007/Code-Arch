@@ -1088,3 +1088,22 @@ fn cycles_and_check_cli_enforce_boundaries_and_exit_codes() {
     assert_eq!(pass_val["violations"].as_array().expect("violations").len(), 0);
     assert_eq!(pass_val["cycle_limit_exceeded"], false);
 }
+
+#[test]
+fn root_index_json_is_machine_parseable_and_deps_limit_truncates() {
+    let scratch = copy_fixture("mono");
+    let out = codearch(&[scratch.path.as_os_str().to_os_string(), "--json".into()]);
+    assert_eq!(out.status.code(), Some(0), "root json exit: {}", stderr_text(&out));
+    let stdout = String::from_utf8(out.stdout.clone()).expect("utf8");
+    assert!(!stdout.contains("Analyzing repository"), "decorative banner leaked: {stdout}");
+    let val: serde_json::Value = serde_json::from_str(&stdout).expect("root index json");
+    assert_eq!(val["files"], 5);
+    assert_eq!(val["import_edges"], 3);
+
+    let deps = query(&scratch.path, &["deps", "packages/web/src/index.ts", "--limit", "1", "--json"]);
+    assert_eq!(deps.status.code(), Some(0), "deps limit exit: {}", stderr_text(&deps));
+    let deps_val: serde_json::Value = serde_json::from_slice(&deps.stdout).expect("deps limit json");
+    assert_eq!(deps_val["deps"].as_array().expect("deps array").len(), 1);
+    assert_eq!(deps_val["total"], 2);
+    assert_eq!(deps_val["truncated"], true);
+}

@@ -235,7 +235,11 @@ impl Server {
         let Some(path) = args.get("path").and_then(|p| p.as_str()) else {
             return tool_error(id, &format!("{name} needs a 'path' string argument"));
         };
-        let (symbol, depth, limit) = if name == "importers" {
+        let limit = match parse_positive_usize(args.get("limit"), &format!("{name} 'limit'")) {
+            Ok(v) => v,
+            Err(msg) => return tool_error(id, &msg),
+        };
+        let (symbol, depth) = if name == "importers" {
             let symbol = match args.get("symbol") {
                 None | Some(serde_json::Value::Null) => None,
                 Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
@@ -245,13 +249,9 @@ impl Server {
                 Ok(v) => v,
                 Err(msg) => return tool_error(id, &msg),
             };
-            let limit = match parse_positive_usize(args.get("limit"), "importers 'limit'") {
-                Ok(v) => v,
-                Err(msg) => return tool_error(id, &msg),
-            };
-            (symbol, depth, limit)
+            (symbol, depth)
         } else {
-            (None, None, None)
+            (None, None)
         };
         let (repo, dir) = self.resolve_context(args, Some(path));
         let target = match query::normalize_target(&repo, path) {
@@ -264,7 +264,7 @@ impl Server {
             Err(e) => return tool_error(id, &missing_index_error(&e, &fresh)),
         };
         let outcome = if name == "deps" {
-            query::answer_deps(&loaded.reverse, Some(&loaded.forward), &loaded.analyzed, &target, fresh)
+            query::answer_deps_limited(&loaded.reverse, Some(&loaded.forward), &loaded.analyzed, &target, limit, fresh)
         } else if let Some(sym) = symbol.as_deref() {
             let symbols = match self.load_symbols(&dir, &repo) {
                 Ok(s) => s,
@@ -296,6 +296,10 @@ impl Server {
             (Some(v), None) => CallersTarget::View(v),
             (None, Some(p)) => CallersTarget::Path(p),
         };
+        let limit = match parse_positive_usize(args.get("limit"), "route_callers 'limit'") {
+            Ok(v) => v,
+            Err(msg) => return tool_error(id, &msg),
+        };
         let (repo, dir) = self.resolve_context(args, None);
         let fresh = freshness::resolve(&repo, &dir, self.refresh);
         let routes = match self.load_routes(&dir, &repo) {
@@ -309,7 +313,7 @@ impl Server {
             Err(e) => return tool_error(id, &missing_index_error(&e, &fresh)),
         };
         let imports = self.load_imports(&dir, &repo).ok().map(|l| l.reverse);
-        reply_outcome(id, query::answer_callers(&routes, imports.as_deref(), target, fresh))
+        reply_outcome(id, query::answer_callers_limited(&routes, imports.as_deref(), target, limit, fresh))
     }
 
     fn call_impact(&self, id: &serde_json::Value, args: &serde_json::Value) -> serde_json::Value {
@@ -411,6 +415,10 @@ impl Server {
             Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(PathBuf::from(s.trim())),
             _ => return tool_error(id, "check 'config' must be a non-empty string"),
         };
+        let limit = match parse_positive_usize(args.get("limit"), "check 'limit'") {
+            Ok(v) => v,
+            Err(msg) => return tool_error(id, &msg),
+        };
         let (repo, dir) = self.resolve_context(args, None);
         let cfg = match crate::check::load_config(&repo, config_path.as_deref()) {
             Ok(c) => c,
@@ -422,7 +430,7 @@ impl Server {
             Err(e) => return tool_error(id, &missing_index_error(&e, &fresh)),
         };
         let report = crate::check::evaluate(&loaded.forward, &cfg);
-        let json = crate::check::check_json(&report, &fresh);
+        let json = crate::check::check_json_limited(&report, limit, &fresh);
         result_reply(id, serde_json::json!({"content": [{"type": "text", "text": json}]}))
     }
 }
@@ -439,10 +447,23 @@ fn parse_positive_usize(val: Option<&serde_json::Value>, label: &str) -> Result<
 }
 
 fn reply_outcome(id: &serde_json::Value, out: LookupOutcome) -> serde_json::Value {
-    match out.miss {
-        Some(reason) => tool_text(id, &format!("{reason}\n{}", out.freshness.summary_line()), false),
-        None => tool_text(id, &out.json, false),
-    }
+    let payload = match out.miss {
+        Some(reason) => match serde_json::from_str::<serde_json::Value>(&out.json) {
+            Ok(mut val) => {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("message".into(), serde_json::json!(reason));
+                }
+                val.to_string()
+            }
+            Err(_) => serde_json::json!({
+                "message": reason,
+                "freshness": out.freshness.to_json(),
+            })
+            .to_string(),
+        },
+        None => out.json,
+    };
+    tool_text(id, &payload, false)
 }
 
 fn missing_index_error(err: &str, fresh: &freshness::Freshness) -> String {
@@ -462,20 +483,21 @@ fn discover() -> serde_json::Value {
 }
 
 fn tools_list() -> serde_json::Value {
-    let repo_prop = serde_json::json!({"type": "string", "description": "Optional repository root path."});
-    let file_prop = serde_json::json!({"type": "string", "description": "File path to look up, repo-relative or absolute."});
+    let repo_prop = serde_json::json!({"type": "string", "description": "Repo root (optional)."});
+    let file_prop = serde_json::json!({"type": "string", "description": "Repo-relative or absolute file path."});
+    let limit_prop = serde_json::json!({"type": "integer", "minimum": 1, "description": "Max items per result list."});
     serde_json::json!({
         "tools": [
             {
                 "name": "importers",
-                "description": "Returns every file that imports a given file (or a specific exported symbol, tracing barrel re-exports and aliases), directly (depth 1) or transitively (depth 2+), from a static code graph.",
+                "description": "Direct (depth 1) and transitive (depth 2+) importers of a file or exported symbol (barrel-aware).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "path": file_prop,
-                        "symbol": {"type": "string", "description": "Optional exported symbol name to trace through barrel re-exports and aliases."},
-                        "depth": {"type": "integer", "minimum": 1, "description": "Deepest import hop to report."},
-                        "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of importers to return."},
+                        "symbol": {"type": "string", "description": "Exported symbol name (follows re-exports and aliases)."},
+                        "depth": {"type": "integer", "minimum": 1, "description": "Max hop depth."},
+                        "limit": limit_prop,
                         "repo": repo_prop
                     },
                     "required": ["path"]
@@ -483,21 +505,26 @@ fn tools_list() -> serde_json::Value {
             },
             {
                 "name": "deps",
-                "description": "Returns every first-party file imported by a given file, from a static code graph.",
+                "description": "First-party files imported by a file.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {"path": file_prop, "repo": repo_prop},
+                    "properties": {
+                        "path": file_prop,
+                        "limit": limit_prop,
+                        "repo": repo_prop
+                    },
                     "required": ["path"]
                 }
             },
             {
                 "name": "route_callers",
-                "description": "Returns frontend TypeScript/JavaScript files whose request URLs match a backend route (Django, Flask, FastAPI, Express, Hono, Fastify, Next.js, or NestJS), along with each caller's direct importers.",
+                "description": "Frontend callers of a backend route (Django/Flask/FastAPI/Express/Hono/Fastify/Next.js/NestJS) + direct importers. Pass view OR path.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "view": {"type": "string", "description": "Backend view or handler name."},
-                        "path": {"type": "string", "description": "Route path to look up instead of a view name."},
+                        "view": {"type": "string", "description": "Backend view/handler name."},
+                        "path": {"type": "string", "description": "Route URL path (mutually exclusive with view)."},
+                        "limit": limit_prop,
                         "repo": repo_prop
                     },
                     "oneOf": [
@@ -508,42 +535,43 @@ fn tools_list() -> serde_json::Value {
             },
             {
                 "name": "impact",
-                "description": "Returns the combined blast radius of changed files — affected source files, affected test files, and cross-language frontend route callers — from explicit paths or current git diff.",
+                "description": "Blast radius (affected source, tests, cross-language routes) for explicit paths or git diff. Pass paths OR base.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "paths": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "Optional list of changed file paths (repo-relative or absolute). Defaults to git working-tree diff when omitted."
+                            "description": "Changed file paths (defaults to git diff)."
                         },
-                        "base": {"type": "string", "description": "Optional git ref (e.g. 'main') to diff against instead of working-tree changes."},
-                        "depth": {"type": "integer", "minimum": 1, "description": "Deepest dependency hop to report."},
-                        "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of affected source/test entries to return per list."},
-                        "tests_only": {"type": "boolean", "description": "Return only affected test files."},
+                        "base": {"type": "string", "description": "Git ref to diff against (mutually exclusive with paths)."},
+                        "depth": {"type": "integer", "minimum": 1, "description": "Max hop depth."},
+                        "limit": limit_prop,
+                        "tests_only": {"type": "boolean", "description": "Only return affected tests."},
                         "repo": repo_prop
                     }
                 }
             },
             {
                 "name": "cycles",
-                "description": "Detects circular import chains across the repository or involving a specific file.",
+                "description": "Circular import chains across repo or involving path.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string", "description": "Optional file path to filter cycles involving that file."},
-                        "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of cycles to return."},
+                        "path": {"type": "string", "description": "Filter cycles involving this file."},
+                        "limit": limit_prop,
                         "repo": repo_prop
                     }
                 }
             },
             {
                 "name": "check",
-                "description": "Evaluates architecture boundary rules and cycle limits defined in .codearch.toml against the static import graph.",
+                "description": "Verify .codearch.toml boundary deny rules and max_cycles.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "config": {"type": "string", "description": "Optional path to a .codearch.toml config file (defaults to <repo>/.codearch.toml)."},
+                        "config": {"type": "string", "description": "Config path (default <repo>/.codearch.toml)."},
+                        "limit": limit_prop,
                         "repo": repo_prop
                     }
                 }
@@ -964,11 +992,23 @@ mod tests {
         let cyc: serde_json::Value = serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(cyc["count"], 1);
         assert_eq!(cyc["cycles"], serde_json::json!([["src/ui/a.ts", "src/ui/b.ts", "src/ui/a.ts"]]));
-        assert!(replies[1]["result"]["content"][0]["text"].as_str().unwrap().contains("no import cycles involving 'src/db/pool.ts'"));
+        // MCP misses must always be valid JSON with both "message" and "freshness".
+        let clean: serde_json::Value = serde_json::from_str(replies[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(clean["count"], 0);
+        assert!(clean["message"].as_str().unwrap().contains("no import cycles involving 'src/db/pool.ts'"));
+        assert!(clean.get("freshness").is_some());
         let chk: serde_json::Value = serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(chk["ok"], false);
         assert_eq!(chk["violations"].as_array().unwrap().len(), 1);
         assert_eq!(chk["cycle_limit_exceeded"], true);
+
+        let more = session(&server, &[
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"deps","arguments":{"path":"src/ui/a.ts","limit":1}}}"#,
+        ]);
+        let deps_lim: serde_json::Value = serde_json::from_str(more[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(deps_lim["deps"].as_array().unwrap().len(), 1);
+        assert_eq!(deps_lim["total"], 2);
+        assert_eq!(deps_lim["truncated"], true);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

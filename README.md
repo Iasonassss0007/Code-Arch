@@ -2,11 +2,13 @@
 
 Local code-graph MCP server for AI coding agents — TypeScript, JavaScript, and Python (including `.vue`/`.svelte` and monorepos).
 
-Gives agents four instant lookups without grepping:
-- **`importers`** — every file that imports a file, directly or transitively
-- **`deps`** — every first-party file a file imports
-- **`route_callers`** — frontend files calling a backend route (Django, Flask, FastAPI, Express, Hono, Fastify, Next.js, or NestJS — by handler name or route path)
-- **`impact`** — combined blast radius for changed files or `git diff`: affected source files, affected tests (`--tests-only`), and cross-language route callers
+Gives agents six instant JSON lookups without grepping (all support `limit`):
+- **`importers`** — direct/transitive importers of a file or exported symbol (traces TS/JS and Python barrels and aliases)
+- **`deps`** — first-party files imported by a file
+- **`route_callers`** — frontend files calling a backend route (Django, Flask, FastAPI, Express, Hono, Fastify, Next.js, NestJS) + direct importers
+- **`impact`** — combined blast radius for changed files or `git diff`: affected source, affected tests (`--tests-only`), and route callers
+- **`cycles`** — circular import chains across the repo or involving a file
+- **`check`** — enforce `.codearch.toml` boundary deny rules and `max_cycles`
 
 Indexes automatically on first call, refreshes when files change, and stores its cache outside your repo so `git status` stays clean.
 
@@ -53,14 +55,15 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Iasonassss0007/Code-Arc
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/Iasonassss0007/Code-Arch/releases/latest/download/codearch-installer.ps1 | iex"
 ```
 
-CLI lookups:
+CLI lookups (add `--refresh --json`, `--limit N` to bound output):
 ```sh
-codearch                           # index current repo
-codearch importers src/lib/auth.ts # who imports this file
-codearch deps src/lib/auth.ts      # what this file imports
-codearch callers TagViewSet        # frontend callers of a backend view
-codearch callers --path /tags/     # same, by route path
-codearch impact --diff --tests-only # affected tests for current git diff
+codearch --json                                    # index current repo
+codearch importers src/lib/auth.ts --symbol sign   # symbol-level importers (barrel-aware)
+codearch deps src/lib/auth.ts                      # what this file imports
+codearch callers TagViewSet | --path /tags/        # frontend callers of a backend route
+codearch impact --diff --tests-only                # affected tests for current git diff
+codearch cycles [file]                             # circular import chains
+codearch check                                     # enforce .codearch.toml boundary rules
 ```
 
 </details>

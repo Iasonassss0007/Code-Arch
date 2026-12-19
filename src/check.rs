@@ -417,25 +417,36 @@ pub fn evaluate(forward: &ImportMap, cfg: &CheckConfig) -> CheckReport {
 }
 
 pub fn check_text(report: &CheckReport) -> String {
+    check_text_limited(report, None)
+}
+
+pub fn check_text_limited(report: &CheckReport, limit: Option<usize>) -> String {
     let mut out = String::new();
     if !report.violations.is_empty() {
-        out.push_str(&format!("Boundary violations ({}):\n", report.violations.len()));
-        for v in &report.violations {
+        let total = report.violations.len();
+        let shown = limit.map_or(total, |cap| cap.min(total));
+        out.push_str(&format!("Boundary violations ({total}):\n"));
+        for v in &report.violations[..shown] {
             let reason = v.reason.as_deref().map(|r| format!(" — {r}")).unwrap_or_default();
             out.push_str(&format!(
                 "  {} -> {}  [deny: {} -> {}]{reason}\n",
                 v.from, v.to, v.rule_from, v.rule_to
             ));
         }
+        if shown < total {
+            out.push_str(&format!("  ... and {} more ({total} total)\n", total - shown));
+        }
     }
     if report.cycle_limit_exceeded {
+        let total = report.cycles.len();
+        let shown = limit.map_or(total, |cap| cap.min(total));
         let max = report.max_cycles.unwrap_or(0);
-        out.push_str(&format!(
-            "Import cycles ({}, max allowed: {max}):\n",
-            report.cycles.len()
-        ));
-        for c in &report.cycles {
+        out.push_str(&format!("Import cycles ({total}, max allowed: {max}):\n"));
+        for c in &report.cycles[..shown] {
             out.push_str(&format!("  {}\n", c.join(" -> ")));
+        }
+        if shown < total {
+            out.push_str(&format!("  ... and {} more ({total} total)\n", total - shown));
         }
     }
     if report.ok {
@@ -449,8 +460,14 @@ pub fn check_text(report: &CheckReport) -> String {
 }
 
 pub fn check_json(report: &CheckReport, fresh: &Freshness) -> String {
-    let violations: Vec<serde_json::Value> = report
-        .violations
+    check_json_limited(report, None, fresh)
+}
+
+pub fn check_json_limited(report: &CheckReport, limit: Option<usize>, fresh: &Freshness) -> String {
+    let total_v = report.violations.len();
+    let v_truncated = limit.is_some_and(|cap| total_v > cap);
+    let shown_v = limit.map_or(total_v, |cap| cap.min(total_v));
+    let violations: Vec<serde_json::Value> = report.violations[..shown_v]
         .iter()
         .map(|v| {
             let mut obj = serde_json::json!({
@@ -469,10 +486,23 @@ pub fn check_json(report: &CheckReport, fresh: &Freshness) -> String {
         "violations": violations,
         "freshness": fresh.to_json(),
     });
+    let mut c_truncated = false;
     if let Some(max) = report.max_cycles {
+        let total_c = report.cycles.len();
+        c_truncated = limit.is_some_and(|cap| total_c > cap);
+        let shown_c = limit.map_or(total_c, |cap| cap.min(total_c));
         payload["max_cycles"] = serde_json::json!(max);
-        payload["cycles"] = serde_json::json!(report.cycles);
+        payload["cycles"] = serde_json::json!(&report.cycles[..shown_c]);
         payload["cycle_limit_exceeded"] = serde_json::json!(report.cycle_limit_exceeded);
+        if c_truncated {
+            payload["total_cycles"] = serde_json::json!(total_c);
+        }
+    }
+    if v_truncated {
+        payload["total_violations"] = serde_json::json!(total_v);
+    }
+    if v_truncated || c_truncated {
+        payload["truncated"] = serde_json::json!(true);
     }
     payload.to_string()
 }
@@ -482,8 +512,12 @@ pub fn load_config(repo: &Path, explicit: Option<&Path>) -> Result<CheckConfig, 
     let path = explicit
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| repo.join(".codearch.toml"));
-    let text = std::fs::read_to_string(&path)
-        .map_err(|_| format!("no config file at {}", path.display()))?;
+    let text = std::fs::read_to_string(&path).map_err(|_| {
+        format!(
+            "no config file at {}; create .codearch.toml with `max_cycles = 0` and/or `[[deny]]` (`from = \"src/ui/**\"`, `to = \"src/db/**\"`), or pass --config <path>",
+            path.display()
+        )
+    })?;
     parse_config(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -832,5 +866,31 @@ reason = "UI must not import DB"
         assert!(text.contains("Boundary violations (1):"));
         assert!(text.contains("keep UI decoupled"));
         assert!(text.contains("Import cycles (1, max allowed: 0):"));
+
+        // Bounded check output & self-explanatory missing-config hint.
+        let fresh = Freshness {
+            state: crate::freshness::State::Fresh,
+            index_age_minutes: Some(0),
+            changed_count: 0,
+            changed: Vec::new(),
+            refreshed: false,
+            refresh_error: None,
+        };
+        let mut rep2 = rep.clone();
+        rep2.violations.push(BoundaryViolation {
+            from: "src/ui/other.ts".into(),
+            to: "src/db/client.ts".into(),
+            rule_from: "src/ui/**".into(),
+            rule_to: "src/db/**".into(),
+            reason: None,
+        });
+        let j: serde_json::Value = serde_json::from_str(&check_json_limited(&rep2, Some(1), &fresh)).unwrap();
+        assert_eq!(j["ok"], false);
+        assert_eq!(j["violations"].as_array().unwrap().len(), 1);
+        assert_eq!(j["total_violations"], 2);
+        assert_eq!(j["truncated"], true);
+
+        let missing = load_config(Path::new("nonexistent-codearch-repo-xyz"), None).unwrap_err();
+        assert!(missing.contains("max_cycles = 0") && missing.contains("[[deny]]"), "got: {missing}");
     }
 }

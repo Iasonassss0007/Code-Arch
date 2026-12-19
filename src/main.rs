@@ -10,7 +10,7 @@ use std::path::PathBuf;
 const REFRESH_HELP: &str = "Rebuild the index first when the code changed since it was built, or when that is unknown.";
 
 #[derive(Parser)]
-#[command(name = "codearch", about = "Analyze a repository locally and write a compact map for coding agents", version, args_conflicts_with_subcommands = true)]
+#[command(name = "codearch", about = "Local code-graph CLI and MCP server for AI coding agents", version, args_conflicts_with_subcommands = true)]
 struct Cli {
     #[arg(default_value = ".")]
     path: PathBuf,
@@ -32,6 +32,8 @@ struct Cli {
     codearch_dir: Option<PathBuf>,
     #[arg(long)]
     unresolved: bool,
+    #[arg(long)]
+    json: bool,
     #[arg(long, hide = true)]
     refresh: bool,
     #[command(subcommand)]
@@ -59,6 +61,8 @@ enum Commands {
     },
     Deps {
         file: String,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        limit: Option<u64>,
         #[arg(long)]
         json: bool,
         #[arg(long, help = REFRESH_HELP)]
@@ -73,6 +77,8 @@ enum Commands {
         view: Option<String>,
         #[arg(long, conflicts_with = "view")]
         path: Option<String>,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        limit: Option<u64>,
         #[arg(long)]
         json: bool,
         #[arg(long, help = REFRESH_HELP)]
@@ -119,6 +125,8 @@ enum Commands {
     Check {
         #[arg(long)]
         config: Option<PathBuf>,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        limit: Option<u64>,
         #[arg(long)]
         json: bool,
         #[arg(long, help = REFRESH_HELP)]
@@ -176,14 +184,41 @@ fn main() -> Result<()> {
         map: cli.map,
         unresolved: cli.unresolved,
     };
-    println!("Analyzing repository...");
     let report = codearch::run(&opts)?;
-    if report.map {
+    if cli.json {
+        print_run_json(&report, &opts);
+    } else if report.map {
         print_map_report(&report, &opts);
     } else {
         print_index_report(&report, &opts);
     }
     Ok(())
+}
+
+fn print_run_json(r: &codearch::RunReport, opts: &Options) {
+    let mut val = serde_json::json!({
+        "files": r.files,
+        "resolution_rate": r.resolution_rate,
+        "unresolved": r.unresolved,
+        "import_edges": r.import_edges,
+        "route_views": r.route_views,
+        "imports_path": r.imports_path.display().to_string(),
+    });
+    if let Some(p) = &r.routes_path {
+        val["routes_path"] = serde_json::json!(p.display().to_string());
+    }
+    if let Some(p) = &r.out_path {
+        val["out_path"] = serde_json::json!(p.display().to_string());
+    }
+    if opts.unresolved && !r.unresolved_pairs.is_empty() {
+        let pairs: Vec<_> = r
+            .unresolved_pairs
+            .iter()
+            .map(|(file, specifier)| serde_json::json!({"file": file, "specifier": specifier}))
+            .collect();
+        val["unresolved_pairs"] = serde_json::json!(pairs);
+    }
+    println!("{val}");
 }
 
 fn print_resolution(report: &codearch::RunReport, show_unresolved: bool) {
@@ -236,25 +271,27 @@ fn print_map_report(r: &codearch::RunReport, opts: &Options) {
 }
 
 fn print_index_report(r: &codearch::RunReport, opts: &Options) {
-    println!("\nSource files:        {}", r.files);
-    print_resolution(r, opts.unresolved);
-    let routes = if r.route_views > 0 {
-        format!("{} backend views with frontend callers", r.route_views)
-    } else {
-        "none found".into()
-    };
-    println!("Import index:        {} imports\nRoute callers:       {routes}\n\nWrote:\n  {}", r.import_edges, r.imports_path.display());
+    let extra = if r.unresolved > 0 { format!(" unresolved={}", r.unresolved) } else { String::new() };
+    println!(
+        "files={} resolution={:.0}%{extra} edges={} routes={}",
+        r.files,
+        r.resolution_rate * 100.0,
+        r.import_edges,
+        r.route_views
+    );
+    println!("imports={}", r.imports_path.display());
     if let Some(p) = &r.routes_path {
-        println!("  {}", p.display());
+        println!("routes={}", p.display());
     }
-    println!("\nNext:\n  codearch importers <file>             who depends on a file");
-    if r.routes_path.is_some() {
-        println!("  codearch callers <View>               which frontend files call a backend view");
+    if opts.unresolved && !r.unresolved_pairs.is_empty() {
+        println!("Unresolved:");
+        for (path, spec) in &r.unresolved_pairs {
+            println!("  {path}: {spec}");
+        }
     }
-    println!("  codearch agents --write AGENTS.md     tell your agents about these lookups\n  codearch --map                        also write the CODEBASE.md overview");
     let root = opts.root.canonicalize().unwrap_or_else(|_| opts.root.clone());
     if std::fs::read_to_string(root.join("CODEBASE.md")).is_ok_and(|t| codearch::render::is_generated_map(&t)) {
-        println!("\nNote: CODEBASE.md is from an earlier run and is no longer updated; re-run with --map to refresh it, or delete it.");
+        println!("note: CODEBASE.md is from an earlier run and is no longer updated; re-run with --map or delete it.");
     }
 }
 
@@ -303,9 +340,9 @@ fn run_command(command: &Commands) -> i32 {
                 }
             }
         }
-        Commands::Deps { file, json, refresh, repo, codearch_dir } => {
+        Commands::Deps { file, limit, json, refresh, repo, codearch_dir } => {
             let (repo, dir) = repo_and_dir(repo, codearch_dir);
-            let opts = query::ImportersQuery { symbol: None, depth: None, limit: None };
+            let opts = query::ImportersQuery { symbol: None, depth: None, limit: limit.map(|l| l as usize) };
             match query::run_file_lookup(&repo, &dir, file, *refresh, &opts, true) {
                 Ok(out) => emit_outcome(out, *json),
                 Err((e, fresh)) => {
@@ -317,7 +354,7 @@ fn run_command(command: &Commands) -> i32 {
                 }
             }
         }
-        Commands::Callers { view, path, json, refresh, repo, codearch_dir } => {
+        Commands::Callers { view, path, limit, json, refresh, repo, codearch_dir } => {
             let (repo, dir) = repo_and_dir(repo, codearch_dir);
             let fresh = codearch::freshness::resolve(&repo, &dir, *refresh);
             let text = match query::index_text(&dir, "routes.md", &repo.display().to_string()) {
@@ -342,7 +379,7 @@ fn run_command(command: &Commands) -> i32 {
                     return 2;
                 }
             };
-            emit_outcome(query::answer_callers(&routes, imports.as_ref(), target, fresh), *json)
+            emit_outcome(query::answer_callers_limited(&routes, imports.as_ref(), target, limit.map(|l| l as usize), fresh), *json)
         }
         Commands::Impact { files, diff: _, base, depth, limit, tests_only, json, refresh, repo, codearch_dir } => {
             let (repo, dir) = repo_and_dir(repo, codearch_dir);
@@ -413,7 +450,7 @@ fn run_command(command: &Commands) -> i32 {
                 *json,
             )
         }
-        Commands::Check { config, json, refresh, repo, codearch_dir } => {
+        Commands::Check { config, limit, json, refresh, repo, codearch_dir } => {
             let (repo, dir) = repo_and_dir(repo, codearch_dir);
             let cfg = match codearch::check::load_config(&repo, config.as_deref()) {
                 Ok(c) => c,
@@ -433,10 +470,11 @@ fn run_command(command: &Commands) -> i32 {
             };
             let forward = query::forward_index(&query::parse_imports(&text));
             let report = codearch::check::evaluate(&forward, &cfg);
+            let cap = limit.map(|l| l as usize);
             if *json {
-                println!("{}", codearch::check::check_json(&report, &fresh));
+                println!("{}", codearch::check::check_json_limited(&report, cap, &fresh));
             } else {
-                print!("{}", codearch::check::check_text(&report));
+                print!("{}", codearch::check::check_text_limited(&report, cap));
             }
             eprintln!("{}", fresh.summary_line());
             if report.ok { 0 } else { 1 }
@@ -558,6 +596,7 @@ mod tests {
         assert_eq!(cli(&["src"]).path, PathBuf::from("src"));
         assert!(cli(&["--map", "--budget", "100", "."]).map);
         assert!(cli(&["--unresolved", "."]).unresolved && !cli(&["."]).unresolved);
+        assert!(cli(&["--json", "."]).json && !cli(&["."]).json);
         assert!(cli(&["--refresh", "."]).command.is_none() && cli(&[".", "--refresh"]).command.is_none());
         assert!(Cli::try_parse_from(["codearch", "-u", "."]).is_err());
         for args in [vec!["codearch", "--budget", "100", "."], vec!["codearch", "--no-git", "."], vec!["codearch", "--out", "m.md", "."]] {
@@ -571,8 +610,8 @@ mod tests {
     fn subcommands_and_flags_parse() {
         assert!(matches!(cli(&["importers", "src/a.ts", "--symbol", "Foo", "--refresh", "--depth", "1", "--limit", "5"]).command, Some(Commands::Importers { symbol: Some(_), refresh: true, depth: Some(1), limit: Some(5), .. })));
         assert!(Cli::try_parse_from(["codearch", "importers", "src/a.ts", "--limit", "0"]).is_err());
-        assert!(matches!(cli(&["deps", "src/a.ts", "--refresh"]).command, Some(Commands::Deps { refresh: true, .. })));
-        assert!(matches!(cli(&["callers", "V", "--refresh", "--json"]).command, Some(Commands::Callers { refresh: true, json: true, .. })));
+        assert!(matches!(cli(&["deps", "src/a.ts", "--refresh", "--limit", "5"]).command, Some(Commands::Deps { refresh: true, limit: Some(5), .. })));
+        assert!(matches!(cli(&["callers", "V", "--refresh", "--limit", "3", "--json"]).command, Some(Commands::Callers { refresh: true, limit: Some(3), json: true, .. })));
         assert!(matches!(cli(&["callers", "--path", "/tags/"]).command, Some(Commands::Callers { view: None, path: Some(_), .. })));
         assert!(Cli::try_parse_from(["codearch", "callers", "--path", "tags", "TagView"]).is_err());
         assert!(Cli::try_parse_from(["codearch", "importers", "src/a.ts", "--depth", "0"]).is_err());
@@ -585,6 +624,6 @@ mod tests {
         assert!(matches!(cli(&["cycles", "src/a.ts", "--limit", "3", "--json"]).command, Some(Commands::Cycles { file: Some(_), limit: Some(3), json: true, .. })));
         assert!(matches!(cli(&["cycles"]).command, Some(Commands::Cycles { file: None, limit: None, .. })));
         assert!(Cli::try_parse_from(["codearch", "cycles", "--limit", "0"]).is_err());
-        assert!(matches!(cli(&["check", "--config", "arch.toml", "--refresh", "--json"]).command, Some(Commands::Check { config: Some(_), refresh: true, json: true, .. })));
+        assert!(matches!(cli(&["check", "--config", "arch.toml", "--limit", "10", "--refresh", "--json"]).command, Some(Commands::Check { config: Some(_), limit: Some(10), refresh: true, json: true, .. })));
     }
 }

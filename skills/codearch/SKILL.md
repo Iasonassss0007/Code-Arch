@@ -1,24 +1,24 @@
 ---
 name: codearch
-description: Static code-graph lookups for TS/JS/Vue/Svelte and Python repos — transitive importers, deps, backend-to-frontend route callers (Django, Flask, FastAPI, Express, Hono, Fastify, Next.js, NestJS), and blast radius / affected tests.
+description: Static code-graph lookups for TS/JS/Vue/Svelte and Python repos — file/symbol importers (barrel-aware), deps, backend-to-frontend route callers (Django/Flask/FastAPI/Express/Hono/Fastify/Next.js/NestJS), blast radius / affected tests, import cycles, and .codearch.toml boundary checks.
 ---
 
 # codearch
 
-Prefer MCP tools when connected (auto-indexes outside the repo; pass `repo` or an absolute `path` across repos):
+Prefer MCP tools when connected (auto-indexes outside the repo; always returns JSON; pass `repo` or absolute `path` across repos; `limit` caps any list):
 - `importers(path, symbol?, depth?, limit?)` — direct/transitive importers of a file or exported symbol (barrel-aware)
-- `deps(path)` — first-party files imported by a file
-- `route_callers(view? | path?)` — frontend callers of a backend route + their direct importers
+- `deps(path, limit?)` — first-party files imported by a file
+- `route_callers(view? | path?, limit?)` — frontend callers of a backend route + direct importers
 - `impact(paths?, base?, depth?, limit?, tests_only?)` — affected source, tests, and routes (defaults to `git diff`)
 - `cycles(path?, limit?)` — circular import chains globally or involving a file
-- `check(config?)` — verify `.codearch.toml` boundary rules and cycle limits
+- `check(config?, limit?)` — verify `.codearch.toml` boundary deny rules and `max_cycles`
 
-CLI fallback (`npx -y @iasonas/codearch setup` or `npm i -g @iasonas/codearch`; add `--refresh --json`):
-- `codearch importers <file> [--symbol <Name>] [--depth 1] --refresh --json`
-- `codearch deps <file> --refresh --json`
-- `codearch callers <View> | --path <route> --refresh --json`
-- `codearch impact [files... | --diff [--base main]] [--tests-only] --refresh --json`
-- `codearch cycles [file] [--limit 20] --refresh --json`
-- `codearch check [--config .codearch.toml] --refresh --json`
+CLI fallback (`codearch <subcommand> --refresh --json`; add `--limit N` to bound output):
+- `codearch importers <file> [--symbol <Name>] [--depth 1] [--limit N] --refresh --json`
+- `codearch deps <file> [--limit N] --refresh --json`
+- `codearch callers <View> | --path <route> [--limit N] --refresh --json`
+- `codearch impact [files... | --diff [--base main]] [--tests-only] [--limit N] --refresh --json`
+- `codearch cycles [file] [--limit N] --refresh --json`
+- `codearch check [--config .codearch.toml] [--limit N] --refresh --json`
 
 Use grep instead for literal text, in-file symbol usages, or languages outside TS/JS/Python.
