@@ -42,6 +42,8 @@ struct Cli {
 enum Commands {
     Importers {
         file: String,
+        #[arg(long)]
+        symbol: Option<String>,
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         depth: Option<u64>,
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
@@ -257,9 +259,15 @@ fn repo_and_dir(repo: &Option<PathBuf>, codearch_dir: &Option<PathBuf>) -> (Path
 
 fn run_command(command: &Commands) -> i32 {
     match command {
-        Commands::Importers { file, depth, limit, json, refresh, repo, codearch_dir } => {
+        Commands::Importers { file, symbol, depth, limit, json, refresh, repo, codearch_dir } => {
             let (repo, dir) = repo_and_dir(repo, codearch_dir);
-            match query::run_file_lookup(&repo, &dir, file, *refresh, depth.map(|d| d as usize), limit.map(|l| l as usize), false) {
+            let sym = symbol.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let opts = query::ImportersQuery {
+                symbol: sym,
+                depth: depth.map(|d| d as usize),
+                limit: limit.map(|l| l as usize),
+            };
+            match query::run_file_lookup(&repo, &dir, file, *refresh, &opts, false) {
                 Ok(out) => emit_outcome(out, *json),
                 Err((e, fresh)) => {
                     eprintln!("{e}");
@@ -272,7 +280,8 @@ fn run_command(command: &Commands) -> i32 {
         }
         Commands::Deps { file, json, refresh, repo, codearch_dir } => {
             let (repo, dir) = repo_and_dir(repo, codearch_dir);
-            match query::run_file_lookup(&repo, &dir, file, *refresh, None, None, true) {
+            let opts = query::ImportersQuery { symbol: None, depth: None, limit: None };
+            match query::run_file_lookup(&repo, &dir, file, *refresh, &opts, true) {
                 Ok(out) => emit_outcome(out, *json),
                 Err((e, fresh)) => {
                     eprintln!("{e}");
@@ -480,7 +489,7 @@ mod tests {
 
     #[test]
     fn subcommands_and_flags_parse() {
-        assert!(matches!(cli(&["importers", "src/a.ts", "--refresh", "--depth", "1", "--limit", "5"]).command, Some(Commands::Importers { refresh: true, depth: Some(1), limit: Some(5), .. })));
+        assert!(matches!(cli(&["importers", "src/a.ts", "--symbol", "Foo", "--refresh", "--depth", "1", "--limit", "5"]).command, Some(Commands::Importers { symbol: Some(_), refresh: true, depth: Some(1), limit: Some(5), .. })));
         assert!(Cli::try_parse_from(["codearch", "importers", "src/a.ts", "--limit", "0"]).is_err());
         assert!(matches!(cli(&["deps", "src/a.ts", "--refresh"]).command, Some(Commands::Deps { refresh: true, .. })));
         assert!(matches!(cli(&["callers", "V", "--refresh", "--json"]).command, Some(Commands::Callers { refresh: true, json: true, .. })));

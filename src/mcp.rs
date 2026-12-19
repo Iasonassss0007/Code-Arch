@@ -28,10 +28,16 @@ struct CachedRoutes {
     routes: Rc<RouteMap>,
 }
 
+struct CachedSymbols {
+    sig: FileSig,
+    symbols: Rc<cache::SymbolIndex>,
+}
+
 #[derive(Default)]
 struct IndexCache {
     imports: HashMap<PathBuf, CachedImports>,
     routes: HashMap<PathBuf, CachedRoutes>,
+    symbols: HashMap<PathBuf, CachedSymbols>,
 }
 
 pub struct Server {
@@ -202,11 +208,37 @@ impl Server {
         Ok(routes)
     }
 
+    fn load_symbols(&self, dir: &Path, repo: &Path) -> Result<Rc<cache::SymbolIndex>, String> {
+        let path = dir.join("cache").join("symbols.json");
+        let sig = query::file_sig(&path).ok_or_else(|| {
+            format!("no symbol index under {}; pass --refresh or run codearch {} first", dir.display(), repo.display())
+        })?;
+        if let Some(hit) = self.cache.borrow().symbols.get(dir)
+            && hit.sig == sig
+        {
+            return Ok(Rc::clone(&hit.symbols));
+        }
+        let symbols = cache::SymbolIndex::load(dir).ok_or_else(|| {
+            format!("stale symbol index under {}; pass --refresh or run codearch {} first", dir.display(), repo.display())
+        })?;
+        let symbols = Rc::new(symbols);
+        self.cache
+            .borrow_mut()
+            .symbols
+            .insert(dir.to_path_buf(), CachedSymbols { sig, symbols: Rc::clone(&symbols) });
+        Ok(symbols)
+    }
+
     fn call_file_tool(&self, id: &serde_json::Value, name: &str, args: &serde_json::Value) -> serde_json::Value {
         let Some(path) = args.get("path").and_then(|p| p.as_str()) else {
             return tool_error(id, &format!("{name} needs a 'path' string argument"));
         };
-        let (depth, limit) = if name == "importers" {
+        let (symbol, depth, limit) = if name == "importers" {
+            let symbol = match args.get("symbol") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                _ => return tool_error(id, "importers 'symbol' must be a non-empty string"),
+            };
             let depth = match parse_positive_usize(args.get("depth"), "importers 'depth'") {
                 Ok(v) => v,
                 Err(msg) => return tool_error(id, &msg),
@@ -215,9 +247,9 @@ impl Server {
                 Ok(v) => v,
                 Err(msg) => return tool_error(id, &msg),
             };
-            (depth, limit)
+            (symbol, depth, limit)
         } else {
-            (None, None)
+            (None, None, None)
         };
         let (repo, dir) = self.resolve_context(args, Some(path));
         let target = match query::normalize_target(&repo, path) {
@@ -231,6 +263,23 @@ impl Server {
         };
         let outcome = if name == "deps" {
             query::answer_deps(&loaded.reverse, Some(&loaded.forward), &loaded.analyzed, &target, fresh)
+        } else if let Some(sym) = symbol.as_deref() {
+            let symbols = match self.load_symbols(&dir, &repo) {
+                Ok(s) => s,
+                Err(e) => return tool_error(id, &missing_index_error(&e, &fresh)),
+            };
+            query::answer_symbol_importers(
+                &query::SymbolImportersInput {
+                    index: &loaded.reverse,
+                    symbols: &symbols,
+                    analyzed: &loaded.analyzed,
+                    target: &target,
+                    symbol: sym,
+                    depth,
+                    limit,
+                },
+                fresh,
+            )
         } else {
             query::answer_importers_limited(&loaded.reverse, &loaded.analyzed, &target, depth, limit, fresh)
         };
@@ -370,11 +419,12 @@ fn tools_list() -> serde_json::Value {
         "tools": [
             {
                 "name": "importers",
-                "description": "Returns every file that imports a given file, directly (depth 1) or transitively (depth 2+), from a static code graph.",
+                "description": "Returns every file that imports a given file (or a specific exported symbol, tracing barrel re-exports and aliases), directly (depth 1) or transitively (depth 2+), from a static code graph.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "path": file_prop,
+                        "symbol": {"type": "string", "description": "Optional exported symbol name to trace through barrel re-exports and aliases."},
                         "depth": {"type": "integer", "minimum": 1, "description": "Deepest import hop to report."},
                         "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of importers to return."},
                         "repo": repo_prop
@@ -783,6 +833,35 @@ mod tests {
         assert_eq!(limited["total"], 2);
         assert_eq!(limited["truncated"], true);
         assert_eq!(replies[5]["result"]["isError"], true);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mcp_importers_symbol_traces_barrel_and_validates_empty_symbol() {
+        let tmp = std::env::temp_dir().join(format!("codearch-mcp-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/core.ts"), "export const keep = 1;\nexport const drop = 2;\n").unwrap();
+        std::fs::write(repo.join("src/index.ts"), "export { keep as kept, drop } from './core';\n").unwrap();
+        std::fs::write(repo.join("src/use_keep.ts"), "import { kept } from './index';\nexport const x = kept;\n").unwrap();
+        std::fs::write(repo.join("src/use_drop.ts"), "import { drop } from './index';\nexport const y = drop;\n").unwrap();
+
+        let server = Server::new(repo, Some(tmp.join("state"))).with_refresh(true);
+        let replies = session(&server, &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"importers","arguments":{"path":"src/core.ts","symbol":"keep"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"importers","arguments":{"path":"src/core.ts","symbol":"   "}}}"#,
+        ]);
+        let ans: serde_json::Value = serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ans["symbol"], "keep");
+        assert_eq!(
+            ans["importers"],
+            serde_json::json!([
+                {"path": "src/index.ts", "depth": 1},
+                {"path": "src/use_keep.ts", "depth": 2}
+            ])
+        );
+        assert_eq!(replies[1]["result"]["isError"], true);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

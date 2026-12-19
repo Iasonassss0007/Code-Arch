@@ -36,6 +36,16 @@ const SYMBOL_NODES: &[(&str, SymbolKind)] = &[
     ("class_definition", SymbolKind::Class),
 ];
 
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct ImportBinding {
+    pub specifier: String,
+    /// Imported symbol name, `"default"`, or `"*"` (namespace / wildcard).
+    pub imported: String,
+    /// Present when this binding re-exports the symbol (under `exported` name, or `"*"` for passthrough).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported: Option<String>,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileParse {
     pub file: FileId,
@@ -58,6 +68,10 @@ pub struct FileParse {
     pub includes: Vec<RouteInclude>,
     #[serde(default)]
     pub router_mounts: Vec<RouterMount>,
+    #[serde(default)]
+    pub bindings: Vec<ImportBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_export: Option<String>,
     pub partial: bool,
 }
 
@@ -168,12 +182,17 @@ fn parse_sfc(parsers: &mut Parsers, id: FileId, src: &str) -> FileParse {
         out.url_segments.extend(one.url_segments);
         out.url_segment_seqs.extend(one.url_segment_seqs);
         out.extends.extend(one.extends);
+        out.bindings.extend(one.bindings);
+        if out.default_export.is_none() {
+            out.default_export = one.default_export;
+        }
         out.http |= one.http;
         out.partial |= one.partial;
     }
     sort_dedup(&mut out.urls);
     sort_dedup(&mut out.url_segments);
     sort_dedup(&mut out.url_segment_seqs);
+    sort_dedup(&mut out.bindings);
     out
 }
 
@@ -269,6 +288,8 @@ pub fn parse_one_treesitter(parsers: &mut Parsers, id: FileId, lang: Language, s
     } else {
         HashMap::new()
     };
+    let mut local_imports: Vec<(String, String, String)> = Vec::new();
+    let mut local_exports: Vec<(String, String)> = Vec::new();
     let visit_ctx = VisitCtx {
         src,
         py: lang.is_python(),
@@ -276,8 +297,26 @@ pub fn parse_one_treesitter(parsers: &mut Parsers, id: FileId, lang: Language, s
         ts_has_backend_fw,
         ts_router_prefixes: &ts_router_prefixes,
     };
-    visit(root, &visit_ctx, false, false, 0, &mut out);
+    let mut ts_bindings = TsBindingsAcc {
+        local_imports: &mut local_imports,
+        local_exports: &mut local_exports,
+    };
+    visit(root, &visit_ctx, &mut ts_bindings, false, false, 0, &mut out);
+    if !lang.is_python() && !local_exports.is_empty() && !local_imports.is_empty() {
+        for (local_name, exported_name) in &local_exports {
+            for (imp_local, spec, imported) in &local_imports {
+                if imp_local == local_name {
+                    out.bindings.push(ImportBinding {
+                        specifier: spec.clone(),
+                        imported: imported.clone(),
+                        exported: Some(exported_name.clone()),
+                    });
+                }
+            }
+        }
+    }
     sort_dedup(&mut out.urls);
+    sort_dedup(&mut out.bindings);
     if lang.is_python() {
         if src.contains("path(") || src.contains("re_path(") || src.contains("url(") || src.contains("register(") {
             python_routes(root, src, &[], &mut out.routes, &mut out.includes, 0);
@@ -317,20 +356,95 @@ fn unquote_exact(s: &str) -> Option<&str> {
     None
 }
 
-fn valid_ts_import_clause(clause: &str) -> bool {
-    let c = clause.trim();
-    if c.is_empty() || c.contains(['\'', '"', ';', '=']) {
-        return false;
-    }
-    c.starts_with('{') || c.starts_with('*') || c.as_bytes()[0].is_ascii_alphabetic() || c.starts_with(['_', '$'])
+fn is_js_identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'$')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
 }
 
-fn valid_ts_reexport_clause(clause: &str) -> bool {
+fn parse_ts_named_list(inner: &str, is_reexport: bool) -> Option<Vec<(&str, &str)>> {
+    let mut out = Vec::new();
+    for raw in inner.split(',') {
+        let item = raw.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = item.split_whitespace().collect();
+        let (orig, alias) = match parts.as_slice() {
+            [name] if *name != "type" && is_js_identifier(name) => (*name, *name),
+            [name, "as", alias] if *name != "type" && is_js_identifier(name) && is_js_identifier(alias) => (*name, *alias),
+            _ => return None,
+        };
+        if !is_reexport && orig == "default" && parts.len() == 1 {
+            return None;
+        }
+        out.push((orig, alias));
+    }
+    Some(out)
+}
+
+fn parse_ts_import_bindings(clause: &str, spec: &str, out: &mut Vec<ImportBinding>) -> Option<()> {
     let c = clause.trim();
     if c.is_empty() || c.contains(['\'', '"', ';', '=']) {
-        return false;
+        return None;
     }
-    (c.starts_with('{') && c.ends_with('}')) || c == "*" || c.starts_with("* as ")
+    if let Some(inner) = c.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        for (orig, _) in parse_ts_named_list(inner, false)? {
+            out.push(ImportBinding { specifier: spec.to_string(), imported: orig.to_string(), exported: None });
+        }
+        return Some(());
+    }
+    if let Some(after) = c.strip_prefix('*') {
+        let rest = after.trim().strip_prefix("as ")?.trim();
+        if !is_js_identifier(rest) {
+            return None;
+        }
+        out.push(ImportBinding { specifier: spec.to_string(), imported: "*".into(), exported: None });
+        return Some(());
+    }
+    if is_js_identifier(c) {
+        out.push(ImportBinding { specifier: spec.to_string(), imported: "default".into(), exported: None });
+        return Some(());
+    }
+    if let Some((first, rest)) = c.split_once(',') {
+        let def = first.trim();
+        if !is_js_identifier(def) {
+            return None;
+        }
+        out.push(ImportBinding { specifier: spec.to_string(), imported: "default".into(), exported: None });
+        return parse_ts_import_bindings(rest, spec, out);
+    }
+    None
+}
+
+fn parse_ts_reexport_bindings(clause: &str, spec: &str, out: &mut Vec<ImportBinding>) -> Option<()> {
+    let c = clause.trim();
+    if c.is_empty() || c.contains(['\'', '"', ';', '=']) {
+        return None;
+    }
+    if c == "*" {
+        out.push(ImportBinding { specifier: spec.to_string(), imported: "*".into(), exported: Some("*".into()) });
+        return Some(());
+    }
+    if let Some(after) = c.strip_prefix("* as ") {
+        let alias = after.trim();
+        if !is_js_identifier(alias) {
+            return None;
+        }
+        out.push(ImportBinding { specifier: spec.to_string(), imported: "*".into(), exported: Some(alias.to_string()) });
+        return Some(());
+    }
+    if let Some(inner) = c.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        for (orig, alias) in parse_ts_named_list(inner, true)? {
+            out.push(ImportBinding {
+                specifier: spec.to_string(),
+                imported: orig.to_string(),
+                exported: Some(alias.to_string()),
+            });
+        }
+        return Some(());
+    }
+    None
 }
 
 fn fast_parse_ts(id: FileId, lang: Language, src: &str) -> Option<FileParse> {
@@ -404,10 +518,9 @@ fn fast_parse_ts(id: FileId, lang: Language, src: &str) -> Option<FileParse> {
             let spec = if let Some(s) = unquote_exact(rest.trim()) {
                 s
             } else if let Some((before_from, after_from)) = rest.rsplit_once(" from ") {
-                if !valid_ts_import_clause(before_from) {
-                    return None;
-                }
-                unquote_exact(after_from.trim())?
+                let s = unquote_exact(after_from.trim())?;
+                parse_ts_import_bindings(before_from, s, &mut out.bindings)?;
+                s
             } else {
                 return None;
             };
@@ -415,10 +528,9 @@ fn fast_parse_ts(id: FileId, lang: Language, src: &str) -> Option<FileParse> {
             continue;
         }
         if let Some(rest) = body.strip_prefix("export ") {
-            if let Some((before_from, after_from)) = rest.rsplit_once(" from ")
-                && valid_ts_reexport_clause(before_from)
-            {
+            if let Some((before_from, after_from)) = rest.rsplit_once(" from ") {
                 let spec = unquote_exact(after_from.trim())?;
+                parse_ts_reexport_bindings(before_from, spec, &mut out.bindings)?;
                 out.refs.push(RawRef { specifier: spec.to_string(), line: line_no });
                 continue;
             }
@@ -456,6 +568,7 @@ fn fast_parse_ts(id: FileId, lang: Language, src: &str) -> Option<FileParse> {
         return None;
     }
     sort_dedup(&mut out.urls);
+    sort_dedup(&mut out.bindings);
     out.http = HTTP_MARKERS.iter().any(|m| src.contains(m));
     sort_dedup(&mut out.url_segments);
     sort_dedup(&mut out.url_segment_seqs);
@@ -556,20 +669,23 @@ fn scan_ts_line_literals(line: &str, out: &mut FileParse) -> Option<()> {
     Some(())
 }
 
-fn parse_py_import_item(part: &str, allow_dotted: bool) -> Option<&str> {
+fn parse_py_import_pair(part: &str, allow_dotted: bool) -> Option<(&str, &str)> {
     let mut it = part.split_whitespace();
     let name = it.next()?;
-    if let Some(kw) = it.next() {
+    let alias = if let Some(kw) = it.next() {
         if kw != "as" {
             return None;
         }
-        let alias = it.next()?;
-        if !is_identifier(alias) || it.next().is_some() {
+        let a = it.next()?;
+        if !is_identifier(a) || it.next().is_some() {
             return None;
         }
-    }
+        a
+    } else {
+        name
+    };
     let valid = if allow_dotted { is_dotted_path(name) } else { name == "*" || is_identifier(name) };
-    valid.then_some(name)
+    valid.then_some((name, alias))
 }
 
 fn fast_parse_py(id: FileId, src: &str) -> Option<FileParse> {
@@ -630,7 +746,7 @@ fn fast_parse_py(id: FileId, src: &str) -> Option<FileParse> {
             }
             if module == "__future__" {
                 for part in names_raw.split(',') {
-                    parse_py_import_item(part, false)?;
+                    parse_py_import_pair(part, false)?;
                 }
                 out.refs.push(RawRef { specifier: "__future__".into(), line: line_no });
                 continue;
@@ -642,9 +758,20 @@ fn fast_parse_py(id: FileId, src: &str) -> Option<FileParse> {
             }
             let sep = if module.ends_with('.') { "" } else { "." };
             for part in names_raw.split(',') {
-                let name = parse_py_import_item(part, false)?;
+                let (name, alias) = parse_py_import_pair(part, false)?;
                 if name != "*" {
                     out.py_members.push(RawRef { specifier: format!("{module}{sep}{name}"), line: line_no });
+                    out.bindings.push(ImportBinding {
+                        specifier: module.to_string(),
+                        imported: name.to_string(),
+                        exported: Some(alias.to_string()),
+                    });
+                } else {
+                    out.bindings.push(ImportBinding {
+                        specifier: module.to_string(),
+                        imported: "*".into(),
+                        exported: Some("*".into()),
+                    });
                 }
             }
             out.refs.push(RawRef { specifier: module.to_string(), line: line_no });
@@ -656,11 +783,16 @@ fn fast_parse_py(id: FileId, src: &str) -> Option<FileParse> {
             }
             let mut names = Vec::new();
             for part in rest.split(',') {
-                let name = parse_py_import_item(part, true)?;
+                let (name, _) = parse_py_import_pair(part, true)?;
                 names.push(name.to_string());
             }
             sort_dedup(&mut names);
             for spec in names {
+                out.bindings.push(ImportBinding {
+                    specifier: spec.clone(),
+                    imported: "*".into(),
+                    exported: None,
+                });
                 out.refs.push(RawRef { specifier: spec, line: line_no });
             }
             continue;
@@ -717,6 +849,7 @@ fn fast_parse_py(id: FileId, src: &str) -> Option<FileParse> {
         return None;
     }
     sort_dedup(&mut out.urls);
+    sort_dedup(&mut out.bindings);
     Some(out)
 }
 
@@ -820,9 +953,15 @@ struct VisitCtx<'a> {
     ts_router_prefixes: &'a HashMap<String, Vec<String>>,
 }
 
+struct TsBindingsAcc<'a> {
+    local_imports: &'a mut Vec<(String, String, String)>,
+    local_exports: &'a mut Vec<(String, String)>,
+}
+
 fn visit(
     node: Node,
     ctx: &VisitCtx<'_>,
+    ts_bindings: &mut TsBindingsAcc<'_>,
     in_export: bool,
     in_specifier: bool,
     depth: usize,
@@ -851,15 +990,23 @@ fn visit(
         visit_python(node, src, line, py_router_prefixes, out);
     } else {
         let exported = in_export || kind == EXPORT_NODE;
-        if IMPORT_NODES.contains(&kind)
-            && let Some(spec) = node.child_by_field_name("source").and_then(|s| string_value(s, src))
-        {
-            out.refs.push(RawRef { specifier: spec, line });
+        if IMPORT_NODES.contains(&kind) {
+            if let Some(spec) = node.child_by_field_name("source").and_then(|s| string_value(s, src)) {
+                if kind == "import_statement" {
+                    extract_ts_import_bindings(node, src, &spec, ts_bindings.local_imports, &mut out.bindings);
+                } else {
+                    extract_ts_reexport_bindings(node, src, &spec, &mut out.bindings);
+                }
+                out.refs.push(RawRef { specifier: spec, line });
+            } else if kind == EXPORT_NODE {
+                extract_ts_local_exports(node, src, ts_bindings.local_exports, &mut out.default_export);
+            }
         }
         if kind == "import_require_clause" {
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
                 if let Some(spec) = string_value(child, src) {
+                    out.bindings.push(ImportBinding { specifier: spec.clone(), imported: "*".into(), exported: None });
                     out.refs.push(RawRef { specifier: spec, line });
                 }
             }
@@ -869,6 +1016,7 @@ fn visit(
         }
         if kind == "call_expression" {
             if let Some(spec) = import_call_specifier(node, src) {
+                extract_ts_require_bindings(node, src, &spec, ts_bindings.local_imports, &mut out.bindings);
                 out.refs.push(RawRef { specifier: spec, line });
             }
             let mut is_route_decl = false;
@@ -934,12 +1082,207 @@ fn visit(
             let mut arg_cur = child.walk();
             for arg in child.children(&mut arg_cur) {
                 let arg_spec = child_spec || skip_first_arg_id.is_some_and(|id| id == arg.id());
-                visit(arg, ctx, in_export || kind == EXPORT_NODE, arg_spec, depth + 2, out);
+                visit(arg, ctx, ts_bindings, in_export || kind == EXPORT_NODE, arg_spec, depth + 2, out);
             }
             continue;
         }
-        visit(child, ctx, in_export || kind == EXPORT_NODE, child_spec, depth + 1, out);
+        visit(child, ctx, ts_bindings, in_export || kind == EXPORT_NODE, child_spec, depth + 1, out);
     }
+}
+
+fn ts_ident_text<'a>(node: Node, src: &'a str) -> Option<&'a str> {
+    if node.kind() == "string" {
+        return node_text(node, src).and_then(unquote_exact);
+    }
+    node_text(node, src)
+}
+
+fn extract_ts_import_bindings(
+    node: Node,
+    src: &str,
+    spec: &str,
+    local_imports: &mut Vec<(String, String, String)>,
+    out: &mut Vec<ImportBinding>,
+) {
+    let mut cur = node.walk();
+    let Some(clause) = node.children(&mut cur).find(|c| c.kind() == "import_clause") else {
+        return;
+    };
+    let mut c2 = clause.walk();
+    for child in clause.children(&mut c2) {
+        match child.kind() {
+            "identifier" => {
+                if let Some(local) = node_text(child, src) {
+                    local_imports.push((local.to_string(), spec.to_string(), "default".into()));
+                }
+                out.push(ImportBinding { specifier: spec.to_string(), imported: "default".into(), exported: None });
+            }
+            "namespace_import" => {
+                let mut nc = child.walk();
+                if let Some(local) = child.children(&mut nc).find(|n| n.kind() == "identifier").and_then(|n| node_text(n, src)) {
+                    local_imports.push((local.to_string(), spec.to_string(), "*".into()));
+                }
+                out.push(ImportBinding { specifier: spec.to_string(), imported: "*".into(), exported: None });
+            }
+            "named_imports" => {
+                let mut nc = child.walk();
+                for item in child.children(&mut nc).filter(|n| n.kind() == "import_specifier") {
+                    if let Some(orig) = item.child_by_field_name("name").and_then(|n| ts_ident_text(n, src)) {
+                        let local = item.child_by_field_name("alias").and_then(|n| node_text(n, src)).unwrap_or(orig);
+                        local_imports.push((local.to_string(), spec.to_string(), orig.to_string()));
+                        out.push(ImportBinding { specifier: spec.to_string(), imported: orig.to_string(), exported: None });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_ts_reexport_bindings(node: Node, src: &str, spec: &str, out: &mut Vec<ImportBinding>) {
+    let mut cur = node.walk();
+    let mut found_clause = false;
+    let mut saw_star = false;
+    for child in node.children(&mut cur) {
+        match child.kind() {
+            "export_clause" => {
+                found_clause = true;
+                let mut ec = child.walk();
+                for item in child.children(&mut ec).filter(|n| n.kind() == "export_specifier") {
+                    if let Some(orig) = item.child_by_field_name("name").and_then(|n| ts_ident_text(n, src)) {
+                        let alias = item.child_by_field_name("alias").and_then(|n| ts_ident_text(n, src)).unwrap_or(orig);
+                        out.push(ImportBinding {
+                            specifier: spec.to_string(),
+                            imported: orig.to_string(),
+                            exported: Some(alias.to_string()),
+                        });
+                    }
+                }
+            }
+            "namespace_export" => {
+                found_clause = true;
+                let mut nc = child.walk();
+                let alias = child
+                    .children(&mut nc)
+                    .find(|n| n.kind() == "identifier")
+                    .and_then(|n| node_text(n, src))
+                    .unwrap_or("*");
+                out.push(ImportBinding {
+                    specifier: spec.to_string(),
+                    imported: "*".into(),
+                    exported: Some(alias.to_string()),
+                });
+            }
+            "*" => saw_star = true,
+            _ => {}
+        }
+    }
+    if !found_clause && saw_star {
+        out.push(ImportBinding { specifier: spec.to_string(), imported: "*".into(), exported: Some("*".into()) });
+    }
+}
+
+fn extract_ts_local_exports(
+    node: Node,
+    src: &str,
+    local_exports: &mut Vec<(String, String)>,
+    default_export: &mut Option<String>,
+) {
+    let mut cur = node.walk();
+    let mut saw_default = false;
+    for child in node.children(&mut cur) {
+        if !child.is_named() {
+            if node_text(child, src) == Some("default") {
+                saw_default = true;
+            }
+            continue;
+        }
+        if child.kind() == "export_clause" {
+            let mut ec = child.walk();
+            for item in child.children(&mut ec).filter(|n| n.kind() == "export_specifier") {
+                if let Some(local) = item.child_by_field_name("name").and_then(|n| node_text(n, src)) {
+                    let exported = item.child_by_field_name("alias").and_then(|n| ts_ident_text(n, src)).unwrap_or(local);
+                    local_exports.push((local.to_string(), exported.to_string()));
+                }
+            }
+        } else if saw_default {
+            match child.kind() {
+                "identifier" => {
+                    if let Some(name) = node_text(child, src) {
+                        local_exports.push((name.to_string(), "default".into()));
+                        if default_export.is_none() {
+                            *default_export = Some(name.to_string());
+                        }
+                    }
+                }
+                "function_declaration" | "generator_function_declaration" | "class_declaration" | "abstract_class_declaration" => {
+                    if default_export.is_none()
+                        && let Some(name) = child.child_by_field_name("name").and_then(|n| node_text(n, src))
+                    {
+                        *default_export = Some(name.to_string());
+                    }
+                }
+                _ => {}
+            }
+            break;
+        }
+    }
+}
+
+fn extract_ts_require_bindings(
+    call: Node,
+    src: &str,
+    spec: &str,
+    local_imports: &mut Vec<(String, String, String)>,
+    out: &mut Vec<ImportBinding>,
+) {
+    if let Some(parent) = call.parent().filter(|p| p.kind() == "variable_declarator")
+        && let Some(lhs) = parent.child_by_field_name("name")
+    {
+        if lhs.kind() == "identifier"
+            && let Some(local) = node_text(lhs, src)
+        {
+            local_imports.push((local.to_string(), spec.to_string(), "*".into()));
+            out.push(ImportBinding { specifier: spec.to_string(), imported: "*".into(), exported: None });
+            return;
+        }
+        if lhs.kind() == "object_pattern" {
+            let mut cur = lhs.walk();
+            let mut matched = false;
+            for child in lhs.children(&mut cur) {
+                match child.kind() {
+                    "shorthand_property_identifier_pattern" => {
+                        if let Some(name) = node_text(child, src) {
+                            matched = true;
+                            local_imports.push((name.to_string(), spec.to_string(), name.to_string()));
+                            out.push(ImportBinding { specifier: spec.to_string(), imported: name.to_string(), exported: None });
+                        }
+                    }
+                    "pair_pattern" => {
+                        if let Some(orig) = child.child_by_field_name("key").and_then(|n| ts_ident_text(n, src)) {
+                            matched = true;
+                            let local = child
+                                .child_by_field_name("value")
+                                .filter(|v| v.kind() == "identifier")
+                                .and_then(|v| node_text(v, src))
+                                .unwrap_or(orig);
+                            local_imports.push((local.to_string(), spec.to_string(), orig.to_string()));
+                            out.push(ImportBinding { specifier: spec.to_string(), imported: orig.to_string(), exported: None });
+                        }
+                    }
+                    "rest_pattern" => {
+                        matched = true;
+                        out.push(ImportBinding { specifier: spec.to_string(), imported: "*".into(), exported: None });
+                    }
+                    _ => {}
+                }
+            }
+            if matched {
+                return;
+            }
+        }
+    }
+    out.push(ImportBinding { specifier: spec.to_string(), imported: "*".into(), exported: None });
 }
 
 fn call_args_are_non_request(node: Node, src: &str) -> bool {
@@ -971,14 +1314,32 @@ fn visit_python(node: Node, src: &str, line: usize, router_prefixes: &HashMap<St
     match node.kind() {
         "import_statement" => {
             for spec in python_import_names(node, src) {
+                out.bindings.push(ImportBinding {
+                    specifier: spec.clone(),
+                    imported: "*".into(),
+                    exported: None,
+                });
                 out.refs.push(RawRef { specifier: spec, line });
             }
         }
         "import_from_statement" => {
             if let Some(spec) = python_from_module(node, src) {
                 let sep = if spec.ends_with('.') { "" } else { "." };
-                for name in python_from_names(node, src) {
-                    out.py_members.push(RawRef { specifier: format!("{spec}{sep}{name}"), line });
+                for (name, alias) in python_from_bindings(node, src) {
+                    if name == "*" {
+                        out.bindings.push(ImportBinding {
+                            specifier: spec.clone(),
+                            imported: "*".into(),
+                            exported: Some("*".into()),
+                        });
+                    } else {
+                        out.py_members.push(RawRef { specifier: format!("{spec}{sep}{name}"), line });
+                        out.bindings.push(ImportBinding {
+                            specifier: spec.clone(),
+                            imported: name,
+                            exported: Some(alias),
+                        });
+                    }
                 }
                 out.refs.push(RawRef { specifier: spec, line });
             }
@@ -1058,7 +1419,7 @@ fn python_from_module(node: Node, src: &str) -> Option<String> {
     }
 }
 
-fn python_from_names(node: Node, src: &str) -> Vec<String> {
+fn python_from_bindings(node: Node, src: &str) -> Vec<(String, String)> {
     let (mut out, mut after_import, mut cursor) = (Vec::new(), false, node.walk());
     for child in node.children(&mut cursor) {
         if !child.is_named() {
@@ -1066,13 +1427,24 @@ fn python_from_names(node: Node, src: &str) -> Vec<String> {
             continue;
         }
         if !after_import { continue; }
-        let name = match child.kind() {
-            "dotted_name" => Some(child),
-            "aliased_import" => child.child_by_field_name("name"),
-            _ => None,
-        };
-        if let Some(t) = name.and_then(|n| node_text(n, src)).filter(|t| is_identifier(t)) {
-            out.push(t.to_string());
+        match child.kind() {
+            "wildcard_import" => out.push(("*".into(), "*".into())),
+            "dotted_name" => {
+                if let Some(t) = node_text(child, src).filter(|t| is_identifier(t)) {
+                    out.push((t.to_string(), t.to_string()));
+                }
+            }
+            "aliased_import" => {
+                if let Some(orig) = child.child_by_field_name("name").and_then(|n| node_text(n, src)).filter(|t| is_identifier(t)) {
+                    let alias = child
+                        .child_by_field_name("alias")
+                        .and_then(|n| node_text(n, src))
+                        .filter(|t| is_identifier(t))
+                        .unwrap_or(orig);
+                    out.push((orig.to_string(), alias.to_string()));
+                }
+            }
+            _ => {}
         }
     }
     out

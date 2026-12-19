@@ -1335,4 +1335,53 @@ proptest! {
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    /// `query::symbol_importers` invariants on arbitrary cyclic barrel graphs:
+    /// - Always terminates even with arbitrary re-export & alias cycles.
+    /// - Never returns the target file itself; every path is unique.
+    /// - Output is strictly sorted by `(depth, path)` and respects `max_depth`.
+    #[test]
+    fn prop_symbol_importers_terminates_and_orders_on_cyclic_barrels(
+        n in 2usize..7,
+        raw_edges in prop::collection::vec((0usize..7, 0usize..7, 0usize..4, 0usize..5), 0..24),
+        target_idx in 0usize..7,
+        sym_idx in 0usize..3,
+        max_depth in prop::option::of(1usize..4),
+    ) {
+        use codearch::cache::{SymbolEdge, SymbolIndex};
+        let names = ["alpha", "beta", "default", "*"];
+        let exports = [None, Some("alpha"), Some("beta"), Some("gamma"), Some("*")];
+        let files: Vec<String> = (0..n).map(|i| format!("src/m{i}.ts")).collect();
+        let mut incoming: BTreeMap<String, Vec<SymbolEdge>> = BTreeMap::new();
+        for (from_i, to_i, imp_i, exp_i) in raw_edges {
+            let from = files[from_i % n].clone();
+            let to = files[to_i % n].clone();
+            incoming.entry(to).or_default().push(SymbolEdge {
+                from,
+                imported: names[imp_i % names.len()].to_string(),
+                exported: exports[exp_i % exports.len()].map(str::to_string),
+            });
+        }
+        let index = SymbolIndex {
+            version: codearch::cache::FORMAT,
+            default_exports: BTreeMap::new(),
+            incoming,
+        };
+        let target = &files[target_idx % n];
+        let sym = names[sym_idx % 3];
+        let hits = query::symbol_importers(&index, target, sym, max_depth);
+
+        let mut seen = HashSet::new();
+        for (p, d) in &hits {
+            prop_assert_ne!(p, target);
+            prop_assert!(*d >= 1);
+            if let Some(cap) = max_depth {
+                prop_assert!(*d <= cap);
+            }
+            prop_assert!(seen.insert(p.clone()), "duplicate hit {p}");
+        }
+        for win in hits.windows(2) {
+            prop_assert!((win[0].1, &win[0].0) < (win[1].1, &win[1].0));
+        }
+    }
 }

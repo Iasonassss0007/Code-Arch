@@ -50,7 +50,9 @@ use std::path::Path;
 /// `Store` gains `unreadable` file stats plus the fast `manifest.json` sidecar.
 /// v13: `FileParse` gains JS/TS backend route declarations and router mounts
 /// (Express, Hono, Fastify, NestJS) plus Next.js file-system routes.
-pub const FORMAT: u32 = 13;
+/// v14: `FileParse` gains import/re-export symbol bindings and `default_export`,
+/// and `cache/symbols.json` stores resolved symbol edges for symbol-level importers.
+pub const FORMAT: u32 = 14;
 
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StoredFile {
@@ -127,6 +129,45 @@ impl Manifest {
             return None;
         }
         Some(manifest)
+    }
+}
+
+/// Resolved symbol-level import or barrel re-export edge targeting a file.
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct SymbolEdge {
+    pub from: String,
+    pub imported: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported: Option<String>,
+}
+
+/// Compact sidecar (`cache/symbols.json`) written beside `manifest.json` so
+/// symbol-level `importers(path, symbol)` queries trace barrel re-exports without
+/// deserializing the full AST cache or changing `imports.md`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SymbolIndex {
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub default_exports: BTreeMap<String, String>,
+    #[serde(default)]
+    pub incoming: BTreeMap<String, Vec<SymbolEdge>>,
+}
+
+impl SymbolIndex {
+    pub fn load(dir: &Path) -> Option<SymbolIndex> {
+        let text = std::fs::read_to_string(dir.join("cache").join("symbols.json")).ok()?;
+        let idx: SymbolIndex = serde_json::from_str(&text).ok()?;
+        if idx.version != FORMAT {
+            return None;
+        }
+        Some(idx)
+    }
+
+    pub fn save(&self, dir: &Path) -> anyhow::Result<()> {
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(&cache_dir)?;
+        let text = serde_json::to_string(self)?;
+        write_atomic(&cache_dir.join("symbols.json"), &text)
     }
 }
 

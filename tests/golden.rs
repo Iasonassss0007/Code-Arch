@@ -935,3 +935,97 @@ fn importers_and_impact_limit_caps_output_and_preserves_tests_only_stdout() {
     assert_eq!(impact_tests.status.code(), Some(0), "impact limit tests-only: {}", stderr_text(&impact_tests));
     assert_eq!(impact_tests.stdout, b"src/a.test.ts\n");
 }
+
+#[test]
+fn symbol_importers_traces_ts_and_python_barrels_and_filters_noise() {
+    let scratch = Scratch::new("symbol-barrels");
+    // TypeScript multi-hop barrel with alias rename, wildcard re-export, namespace re-export,
+    // two-step import+export, default export, and unrelated consumers.
+    write_file(
+        &scratch.path.join("src/auth/token.ts"),
+        "export function signToken(id: string) { return id; }\n\
+         export function verifyToken(tok: string) { return tok.length > 0; }\n",
+    );
+    write_file(
+        &scratch.path.join("src/auth/index.ts"),
+        "export { signToken as makeJwt, verifyToken } from './token';\n",
+    );
+    write_file(
+        &scratch.path.join("src/auth/all.ts"),
+        "export * from './index';\n",
+    );
+    write_file(
+        &scratch.path.join("src/auth/two_step.ts"),
+        "import { signToken } from './token';\n\
+         export { signToken as issueToken };\n",
+    );
+    write_file(
+        &scratch.path.join("src/routes/login.ts"),
+        "import { makeJwt } from '../auth/all';\n\
+         export const runLogin = () => makeJwt('u1');\n",
+    );
+    write_file(
+        &scratch.path.join("src/routes/issue.ts"),
+        "import { issueToken } from '../auth/two_step';\n\
+         export const runIssue = () => issueToken('u2');\n",
+    );
+    write_file(
+        &scratch.path.join("src/routes/profile.ts"),
+        "import { verifyToken } from '../auth';\n\
+         export const checkProfile = () => verifyToken('x');\n",
+    );
+    write_file(
+        &scratch.path.join("src/app.ts"),
+        "import { runLogin } from './routes/login';\n\
+         export const start = runLogin;\n",
+    );
+
+    // Python package barrel (__init__.py) with alias and unrelated consumer.
+    write_file(
+        &scratch.path.join("pkg/crypto.py"),
+        "def sign_token(uid):\n    return uid\n\ndef verify_token(tok):\n    return bool(tok)\n",
+    );
+    write_file(
+        &scratch.path.join("pkg/__init__.py"),
+        "from .crypto import sign_token as make_jwt, verify_token\n",
+    );
+    write_file(
+        &scratch.path.join("app/login.py"),
+        "from pkg import make_jwt\n\ndef handle():\n    return make_jwt('1')\n",
+    );
+    write_file(
+        &scratch.path.join("app/profile.py"),
+        "from pkg import verify_token\n\ndef check():\n    return verify_token('x')\n",
+    );
+
+    index(&scratch.path);
+
+    let ts_out = query(&scratch.path, &["importers", "src/auth/token.ts", "--symbol", "signToken", "--json"]);
+    assert_eq!(ts_out.status.code(), Some(0), "ts symbol importers: {}", stderr_text(&ts_out));
+    let ts_val: serde_json::Value = serde_json::from_slice(&ts_out.stdout).expect("ts symbol json");
+    assert_eq!(ts_val["symbol"], "signToken");
+    let ts_paths: Vec<&str> = ts_val["importers"]
+        .as_array()
+        .expect("importers array")
+        .iter()
+        .filter_map(|v| v["path"].as_str())
+        .collect();
+    assert!(ts_paths.contains(&"src/auth/index.ts"), "missing barrel index: {ts_paths:?}");
+    assert!(ts_paths.contains(&"src/auth/all.ts"), "missing wildcard barrel: {ts_paths:?}");
+    assert!(ts_paths.contains(&"src/auth/two_step.ts"), "missing two-step barrel: {ts_paths:?}");
+    assert!(ts_paths.contains(&"src/routes/login.ts"), "missing aliased consumer: {ts_paths:?}");
+    assert!(ts_paths.contains(&"src/routes/issue.ts"), "missing two-step consumer: {ts_paths:?}");
+    assert!(!ts_paths.contains(&"src/routes/profile.ts"), "unrelated barrel consumer leaked: {ts_paths:?}");
+    assert!(!ts_paths.contains(&"src/app.ts"), "transitive non-symbol importer leaked: {ts_paths:?}");
+
+    let py_out = query(&scratch.path, &["importers", "pkg/crypto.py", "--symbol", "sign_token", "--json"]);
+    assert_eq!(py_out.status.code(), Some(0), "py symbol importers: {}", stderr_text(&py_out));
+    let py_val: serde_json::Value = serde_json::from_slice(&py_out.stdout).expect("py symbol json");
+    let py_paths: Vec<&str> = py_val["importers"]
+        .as_array()
+        .expect("py importers array")
+        .iter()
+        .filter_map(|v| v["path"].as_str())
+        .collect();
+    assert_eq!(py_paths, vec!["pkg/__init__.py", "app/login.py"]);
+}

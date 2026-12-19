@@ -43,9 +43,12 @@ const ASSET_EXTS: &[&str] = &[
     "yml", "graphql", "gql", "wasm",
 ];
 
+pub type ResolvedSymbolEdge = (FileId, FileId, String, Option<String>);
+
 #[derive(Debug, Default)]
 pub struct Resolution {
     pub edges: Vec<(FileId, FileId)>,
+    pub symbol_edges: Vec<ResolvedSymbolEdge>,
     pub externals: BTreeMap<String, usize>,
     pub file_externals: Vec<Vec<String>>,
     pub unresolved: Vec<(FileId, String)>,
@@ -121,6 +124,7 @@ fn strip_extension_slice(rel: &str) -> &str {
 struct FileRes {
     file: FileId,
     edges: Vec<(FileId, FileId)>,
+    symbol_edges: Vec<ResolvedSymbolEdge>,
     externals: Vec<String>,
     unresolved: Vec<(FileId, String)>,
     attempts: usize,
@@ -129,8 +133,8 @@ struct FileRes {
     excluded_refs: usize,
 }
 
-fn resolve_file(
-    p: &FileParse,
+fn resolve_file<'a>(
+    p: &'a FileParse,
     inv: &Inventory,
     mappings: &PathMappings,
     py_roots: &[String],
@@ -142,10 +146,17 @@ fn resolve_file(
     let from_dir = inv.get(from).dir();
     let is_py = inv.get(from).language.is_python();
     let mut fr = FileRes { file: from, ..Default::default() };
+    let track_specs = !p.bindings.is_empty();
+    let mut spec_targets: FastMap<&'a str, FileId> = FastMap::default();
 
-    let mut push_edge_local = |to: FileId| {
-        if to != from && !fr.edges.contains(&(from, to)) {
-            fr.edges.push((from, to));
+    let mut push_edge_local = |to: FileId, spec: Option<&'a str>| {
+        if to != from {
+            if let Some(s) = spec.filter(|_| track_specs) {
+                spec_targets.entry(s).or_insert(to);
+            }
+            if !fr.edges.contains(&(from, to)) {
+                fr.edges.push((from, to));
+            }
         }
     };
 
@@ -155,7 +166,7 @@ fn resolve_file(
             if let Some(dotted) = spec.strip_prefix(DJANGO_INCLUDE_MARKER) {
                 fr.attempts += 1;
                 match resolve_dotted(dotted, py_roots, index, buf) {
-                    Some(to) => { fr.hits += 1; push_edge_local(to); }
+                    Some(to) => { fr.hits += 1; push_edge_local(to, None); }
                     None => fr.unresolved.push((from, spec.to_string())),
                 }
             } else if spec.is_empty() {
@@ -166,7 +177,7 @@ fn resolve_file(
             } else if spec.starts_with('.') {
                 fr.attempts += 1;
                 match resolve_py_relative(spec, from_dir, index, buf) {
-                    Some(to) => { fr.hits += 1; push_edge_local(to); }
+                    Some(to) => { fr.hits += 1; push_edge_local(to, Some(spec)); }
                     None => fr.unresolved.push((from, spec.to_string())),
                 }
             } else if let Some(to) = resolve_dotted(spec, py_roots, index, buf)
@@ -174,7 +185,7 @@ fn resolve_file(
             {
                 fr.attempts += 1;
                 fr.hits += 1;
-                push_edge_local(to);
+                push_edge_local(to, Some(spec));
             } else if py_local.contains(spec.split('.').next().unwrap_or(spec)) {
                 fr.attempts += 1;
                 fr.unresolved.push((from, spec.to_string()));
@@ -188,7 +199,7 @@ fn resolve_file(
         {
             fr.attempts += 1;
             fr.hits += 1;
-            push_edge_local(to);
+            push_edge_local(to, Some(spec));
             continue;
         }
         if spec.starts_with('.') && is_asset(spec) {
@@ -208,7 +219,7 @@ fn resolve_file(
             Some(to) => {
                 fr.attempts += 1;
                 fr.hits += 1;
-                push_edge_local(to);
+                push_edge_local(to, Some(spec));
             }
             None if spec.starts_with('.') && on_disk(&inv.root, &profile::rebase(from_dir, spec)) => {
                 fr.excluded_refs += 1;
@@ -219,6 +230,7 @@ fn resolve_file(
             }
         }
     }
+    let mut py_member_targets: FastMap<&str, FileId> = FastMap::default();
     for m in &p.py_members {
         let spec = m.specifier.as_str();
         let to = if spec.starts_with('.') {
@@ -227,7 +239,28 @@ fn resolve_file(
             resolve_dotted(spec, py_roots, index, buf)
         };
         if let Some(to) = to {
-            push_edge_local(to);
+            if track_specs && to != from {
+                py_member_targets.entry(spec).or_insert(to);
+            }
+            push_edge_local(to, None);
+        }
+    }
+    if track_specs {
+        for b in &p.bindings {
+            if is_py {
+                if b.imported != "*" {
+                    let sep = if b.specifier.ends_with('.') { "" } else { "." };
+                    let member_spec = format!("{}{sep}{}", b.specifier, b.imported);
+                    if let Some(&sub_id) = py_member_targets.get(member_spec.as_str()) {
+                        fr.symbol_edges.push((from, sub_id, "*".into(), b.exported.clone()));
+                    }
+                }
+                if let Some(&to) = spec_targets.get(b.specifier.as_str()) {
+                    fr.symbol_edges.push((from, to, b.imported.clone(), b.exported.clone()));
+                }
+            } else if let Some(&to) = spec_targets.get(b.specifier.as_str()) {
+                fr.symbol_edges.push((from, to, b.imported.clone(), b.exported.clone()));
+            }
         }
     }
     if fr.edges.len() > 1 {
@@ -261,8 +294,10 @@ pub fn resolve_all(inv: &Inventory, parsed: &[FileParse], mappings: &PathMapping
     };
 
     let edge_cap: usize = per_file.iter().map(|f| f.edges.len()).sum();
+    let sym_cap: usize = per_file.iter().map(|f| f.symbol_edges.len()).sum();
     let mut out = Resolution {
         edges: Vec::with_capacity(edge_cap),
+        symbol_edges: Vec::with_capacity(sym_cap),
         file_externals: vec![Vec::new(); inv.len()],
         ..Default::default()
     };
@@ -278,6 +313,7 @@ pub fn resolve_all(inv: &Inventory, parsed: &[FileParse], mappings: &PathMapping
         }
         prev_file = Some(fr.file);
         out.edges.extend(fr.edges);
+        out.symbol_edges.extend(fr.symbol_edges);
         if !fr.externals.is_empty() {
             let mut fe = out.file_externals.get_mut(fr.file);
             for pkg in fr.externals {
@@ -310,6 +346,37 @@ pub fn resolve_all(inv: &Inventory, parsed: &[FileParse], mappings: &PathMapping
         out.edges.dedup();
     }
     out
+}
+
+/// Build the serializable symbol-edge sidecar from resolved symbol bindings.
+pub fn build_symbol_index(inv: &Inventory, parsed: &[FileParse], res: &Resolution) -> crate::cache::SymbolIndex {
+    let mut default_exports = BTreeMap::new();
+    for p in parsed {
+        if let Some(name) = &p.default_export
+            && let Some(f) = inv.files.get(p.file)
+        {
+            default_exports.insert(f.rel.clone(), name.clone());
+        }
+    }
+    let mut incoming: BTreeMap<String, Vec<crate::cache::SymbolEdge>> = BTreeMap::new();
+    for (from, to, imported, exported) in &res.symbol_edges {
+        if let (Some(src), Some(dst)) = (inv.files.get(*from), inv.files.get(*to)) {
+            incoming.entry(dst.rel.clone()).or_default().push(crate::cache::SymbolEdge {
+                from: src.rel.clone(),
+                imported: imported.clone(),
+                exported: exported.clone(),
+            });
+        }
+    }
+    for edges in incoming.values_mut() {
+        edges.sort();
+        edges.dedup();
+    }
+    crate::cache::SymbolIndex {
+        version: crate::cache::FORMAT,
+        default_exports,
+        incoming,
+    }
 }
 
 fn strip_spec_query(spec: &str) -> &str {

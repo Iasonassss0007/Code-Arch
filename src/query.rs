@@ -141,6 +141,84 @@ pub fn importers(index: &ImportMap, target: &str, max_depth: Option<usize>) -> V
     out
 }
 
+/// Trace files that import or re-export `symbol` from `target`, following barrel
+/// re-export chains (and alias renames) across TS/JS and Python without pulling
+/// in unrelated importers of intermediate barrels.
+pub fn symbol_importers(
+    symbols: &crate::cache::SymbolIndex,
+    target: &str,
+    symbol: &str,
+    max_depth: Option<usize>,
+) -> Vec<(String, usize)> {
+    let mut visited: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut hits: BTreeMap<String, usize> = BTreeMap::new();
+    let mut queue: VecDeque<(String, String, usize)> = VecDeque::new();
+
+    visited.insert((target.to_string(), symbol.to_string()), 0);
+    queue.push_back((target.to_string(), symbol.to_string(), 0));
+    if symbol != "default"
+        && symbols.default_exports.get(target).is_some_and(|d| d == symbol)
+    {
+        visited.insert((target.to_string(), "default".to_string()), 0);
+        queue.push_back((target.to_string(), "default".to_string(), 0));
+    }
+
+    while let Some((node, sym, depth)) = queue.pop_front() {
+        if visited.get(&(node.clone(), sym.clone())).is_some_and(|&best| depth > best) {
+            continue;
+        }
+        if max_depth.is_some_and(|m| depth >= m) {
+            continue;
+        }
+        let is_py = node.ends_with(".py");
+        let is_barrel = !is_py || node == "__init__.py" || node.ends_with("/__init__.py");
+        let allow_wildcard = depth == 0 || is_barrel;
+
+        let Some(edges) = symbols.incoming.get(&node) else {
+            continue;
+        };
+        for edge in edges {
+            let matched = if edge.imported == sym {
+                true
+            } else if edge.imported == "*" {
+                if edge.exported.is_some() {
+                    // ES `export *` never forwards `default`; Python `from x import *` forwards all names.
+                    allow_wildcard && (is_py || sym != "default")
+                } else {
+                    allow_wildcard
+                }
+            } else {
+                false
+            };
+            if !matched {
+                continue;
+            }
+            let next_depth = depth + 1;
+            if edge.from != target {
+                match hits.get_mut(&edge.from) {
+                    Some(d) if *d <= next_depth => {}
+                    Some(d) => *d = next_depth,
+                    None => {
+                        hits.insert(edge.from.clone(), next_depth);
+                    }
+                }
+            }
+            if let Some(exp) = &edge.exported {
+                let next_sym = if exp == "*" { sym.clone() } else { exp.clone() };
+                let key = (edge.from.clone(), next_sym.clone());
+                if visited.get(&key).is_none_or(|&d| next_depth < d) {
+                    visited.insert(key, next_depth);
+                    queue.push_back((edge.from.clone(), next_sym, next_depth));
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<(String, usize)> = hits.into_iter().collect();
+    out.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
+    out
+}
+
 pub fn normalize_target(repo: &Path, raw: &str) -> Result<String, String> {
     let slashed = raw.replace('\\', "/");
     let rel = slashed.strip_prefix("./").unwrap_or(&slashed);
@@ -596,6 +674,50 @@ pub fn answer_importers_limited(
     LookupOutcome { freshness: fresh, text, json, miss }
 }
 
+pub struct SymbolImportersInput<'a> {
+    pub index: &'a ImportMap,
+    pub symbols: &'a crate::cache::SymbolIndex,
+    pub analyzed: &'a BTreeSet<String>,
+    pub target: &'a str,
+    pub symbol: &'a str,
+    pub depth: Option<usize>,
+    pub limit: Option<usize>,
+}
+
+pub fn answer_symbol_importers(input: &SymbolImportersInput<'_>, fresh: Freshness) -> LookupOutcome {
+    let mut hits = symbol_importers(input.symbols, input.target, input.symbol, input.depth);
+    let total = hits.len();
+    let truncated = input.limit.is_some_and(|cap| hits.len() > cap);
+    if let Some(cap) = input.limit {
+        hits.truncate(cap);
+    }
+    let fj = fresh.to_json();
+    let items: Vec<_> = hits.iter().map(|(p, d)| serde_json::json!({"path": p, "depth": d})).collect();
+    let mut payload = serde_json::json!({
+        "target": input.target,
+        "symbol": input.symbol,
+        "importers": items,
+    });
+    if truncated {
+        payload["total"] = serde_json::json!(total);
+        payload["truncated"] = serde_json::json!(true);
+    }
+    let json = with_freshness(payload, Some(&fj));
+    let miss = (total == 0).then(|| {
+        if !path_in_index(input.index, input.target) && !input.analyzed.contains(input.target) {
+            not_in_index_with(input.index, input.analyzed, input.target)
+        } else {
+            let tail = if fresh.is_stale() { ", or the index is stale" } else { "" };
+            format!("no importers of symbol '{}' from '{}'{}", input.symbol, input.target, tail)
+        }
+    });
+    let mut text = if miss.is_some() { String::new() } else { importers_text(&hits) };
+    if truncated {
+        text.push_str(&format!("... and {} more ({total} total)\n", total - hits.len()));
+    }
+    LookupOutcome { freshness: fresh, text, json, miss }
+}
+
 pub fn answer_deps(
     index: &ImportMap,
     forward: Option<&ImportMap>,
@@ -903,14 +1025,19 @@ pub fn answer_impact(
     LookupOutcome { freshness: fresh, text, json, miss }
 }
 
+pub struct ImportersQuery<'a> {
+    pub symbol: Option<&'a str>,
+    pub depth: Option<usize>,
+    pub limit: Option<usize>,
+}
+
 /// CLI helper: resolves freshness, reads `imports.md` and `analyzed_paths`, then answers.
 pub fn run_file_lookup(
     repo: &Path,
     dir: &Path,
     file: &str,
     refresh: bool,
-    depth: Option<usize>,
-    limit: Option<usize>,
+    opts: &ImportersQuery<'_>,
     is_deps: bool,
 ) -> Result<LookupOutcome, (String, Option<String>)> {
     let target = normalize_target(repo, file).map_err(|e| (e, None))?;
@@ -919,11 +1046,34 @@ pub fn run_file_lookup(
         .map_err(|e| (e, Some(fresh.summary_line())))?;
     let index = parse_imports(&text);
     let analyzed = analyzed_paths(dir);
-    Ok(if is_deps {
-        answer_deps(&index, None, &analyzed, &target, fresh)
-    } else {
-        answer_importers_limited(&index, &analyzed, &target, depth, limit, fresh)
-    })
+    if is_deps {
+        return Ok(answer_deps(&index, None, &analyzed, &target, fresh));
+    }
+    if let Some(symbol) = opts.symbol {
+        let symbols = crate::cache::SymbolIndex::load(dir).ok_or_else(|| {
+            (
+                format!(
+                    "no symbol index under {}; pass --refresh or run codearch {} first",
+                    dir.display(),
+                    repo.display()
+                ),
+                Some(fresh.summary_line()),
+            )
+        })?;
+        return Ok(answer_symbol_importers(
+            &SymbolImportersInput {
+                index: &index,
+                symbols: &symbols,
+                analyzed: &analyzed,
+                target: &target,
+                symbol,
+                depth: opts.depth,
+                limit: opts.limit,
+            },
+            fresh,
+        ));
+    }
+    Ok(answer_importers_limited(&index, &analyzed, &target, opts.depth, opts.limit, fresh))
 }
 
 #[cfg(test)]
@@ -1219,5 +1369,87 @@ mod tests {
         assert_eq!(to_val["truncated"], true);
         assert_eq!(to_val["total_tests"], 2);
         assert!(to_val.get("total_source").is_none());
+    }
+
+    #[test]
+    fn symbol_importers_traces_barrels_aliases_defaults_and_cycles() {
+        use crate::cache::{SymbolEdge, SymbolIndex};
+
+        let mut incoming: BTreeMap<String, Vec<SymbolEdge>> = BTreeMap::new();
+        // token.ts -> auth/index.ts (aliased re-export) & direct.ts (unrelated symbol) & ns.ts (import * as)
+        incoming.insert(
+            "src/auth/token.ts".into(),
+            vec![
+                SymbolEdge { from: "src/auth/index.ts".into(), imported: "signToken".into(), exported: Some("makeJwt".into()) },
+                SymbolEdge { from: "src/auth/index.ts".into(), imported: "verifyToken".into(), exported: Some("verifyToken".into()) },
+                SymbolEdge { from: "src/direct_other.ts".into(), imported: "verifyToken".into(), exported: None },
+                SymbolEdge { from: "src/ns_consumer.ts".into(), imported: "*".into(), exported: None },
+            ],
+        );
+        // auth/index.ts -> barrel2.ts (export *), login.ts (imports makeJwt), profile.ts (imports verifyToken)
+        incoming.insert(
+            "src/auth/index.ts".into(),
+            vec![
+                SymbolEdge { from: "src/barrel2.ts".into(), imported: "*".into(), exported: Some("*".into()) },
+                SymbolEdge { from: "src/login.ts".into(), imported: "makeJwt".into(), exported: None },
+                SymbolEdge { from: "src/profile.ts".into(), imported: "verifyToken".into(), exported: None },
+            ],
+        );
+        // barrel2.ts <-> auth/index.ts cycle + deep.ts consumer of makeJwt
+        incoming.insert(
+            "src/barrel2.ts".into(),
+            vec![
+                SymbolEdge { from: "src/auth/index.ts".into(), imported: "*".into(), exported: Some("*".into()) },
+                SymbolEdge { from: "src/deep.ts".into(), imported: "makeJwt".into(), exported: None },
+            ],
+        );
+        // Default export test: Button.tsx default_export = "Button", export * skips default, DirectBtn imports default
+        let mut default_exports = BTreeMap::new();
+        default_exports.insert("src/Button.tsx".into(), "Button".into());
+        incoming.insert(
+            "src/Button.tsx".into(),
+            vec![
+                SymbolEdge { from: "src/ui/index.ts".into(), imported: "*".into(), exported: Some("*".into()) },
+                SymbolEdge { from: "src/ui/named.ts".into(), imported: "default".into(), exported: Some("Btn".into()) },
+                SymbolEdge { from: "src/DirectBtn.tsx".into(), imported: "default".into(), exported: None },
+            ],
+        );
+        incoming.insert(
+            "src/ui/named.ts".into(),
+            vec![SymbolEdge { from: "src/Page.tsx".into(), imported: "Btn".into(), exported: None }],
+        );
+
+        let symbols = SymbolIndex { version: crate::cache::FORMAT, default_exports, incoming };
+
+        let hits = symbol_importers(&symbols, "src/auth/token.ts", "signToken", None);
+        assert_eq!(
+            hits,
+            vec![
+                ("src/auth/index.ts".into(), 1),
+                ("src/ns_consumer.ts".into(), 1),
+                ("src/barrel2.ts".into(), 2),
+                ("src/login.ts".into(), 2),
+                ("src/deep.ts".into(), 3),
+            ]
+        );
+        // Depth cap 1 returns only direct importers/barrels.
+        assert_eq!(
+            symbol_importers(&symbols, "src/auth/token.ts", "signToken", Some(1)),
+            vec![("src/auth/index.ts".into(), 1), ("src/ns_consumer.ts".into(), 1)]
+        );
+        // Default export queried by its declaration name finds default importers & named default re-exports,
+        // and does NOT erroneously flow through `export *` (`ui/index.ts` excluded for `default`, though `Button` as named would match `export *`).
+        let def_hits = symbol_importers(&symbols, "src/Button.tsx", "default", None);
+        assert_eq!(
+            def_hits,
+            vec![
+                ("src/DirectBtn.tsx".into(), 1),
+                ("src/ui/named.ts".into(), 1),
+                ("src/Page.tsx".into(), 2),
+            ]
+        );
+        let named_def_hits = symbol_importers(&symbols, "src/Button.tsx", "Button", None);
+        assert!(named_def_hits.iter().any(|(p, d)| p == "src/DirectBtn.tsx" && *d == 1));
+        assert!(named_def_hits.iter().any(|(p, d)| p == "src/Page.tsx" && *d == 2));
     }
 }

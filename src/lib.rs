@@ -165,6 +165,7 @@ fn write_indexes(
     inv: &inventory::Inventory,
     imports: &render::ImportsIndex,
     route_links: &[contract::RouteLink],
+    symbols: &cache::SymbolIndex,
 ) -> Result<(PathBuf, Option<PathBuf>)> {
     let imports_path = dir.join("imports.md");
     cache::write_atomic(&imports_path, &imports.markdown)?;
@@ -176,6 +177,7 @@ fn write_indexes(
         cache::write_atomic(&routes_file, &contract::routes_markdown(inv, route_links))?;
         Some(routes_file)
     };
+    symbols.save(dir)?;
     Ok((imports_path, routes_path))
 }
 
@@ -213,6 +215,7 @@ pub fn run(opts: &Options) -> Result<RunReport> {
     let semantic_contracts = contract::semantic_join(&inv, &parsed);
     let route_links = contract::route_join_with_imports(&inv, &parsed, &res.edges);
     let (imports, hubs) = import_index_and_hubs(&inv, &profile, &res, opts.map);
+    let symbols = resolve::build_symbol_index(&inv, &parsed, &res);
 
     let mut report = RunReport {
         files: inv.len(),
@@ -235,7 +238,7 @@ pub fn run(opts: &Options) -> Result<RunReport> {
 
     if !opts.map {
         std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
-        let (imports_path, routes_path) = write_indexes(&dir, &inv, &imports, &route_links)?;
+        let (imports_path, routes_path) = write_indexes(&dir, &inv, &imports, &route_links, &symbols)?;
         if let Err(e) = store.save(&dir) {
             eprintln!("warning: cannot write cache: {e:#}");
         }
@@ -339,7 +342,7 @@ pub fn run(opts: &Options) -> Result<RunReport> {
     };
     cache::write_atomic(&out_path, &markdown)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    let (imports_path, routes_path) = write_indexes(&dir, &inv, &imports, &route_links)?;
+    let (imports_path, routes_path) = write_indexes(&dir, &inv, &imports, &route_links, &symbols)?;
     let index_path = if opts.write_index {
         let p = dir.join("index.json");
         let json = render::index_json(&map_input, map_tokens, index_hierarchy);
