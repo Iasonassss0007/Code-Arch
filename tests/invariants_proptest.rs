@@ -1384,4 +1384,49 @@ proptest! {
             prop_assert!((win[0].1, &win[0].0) < (win[1].1, &win[1].0));
         }
     }
+
+    /// `check::find_cycles` invariants on arbitrary directed graphs:
+    /// - Every returned cycle is closed (`first == last`), has length >= 2, and every consecutive
+    ///   step `(u, v)` is a genuine edge in `forward`.
+    /// - Every internal node in a global cycle is unique (simple cycle) and starts at its min node.
+    /// - Returns empty iff the graph is a DAG (no SCC of size >= 2 and no self-loop).
+    #[test]
+    fn prop_find_cycles_returns_valid_canonical_simple_cycles(
+        n in 1usize..9,
+        raw_edges in prop::collection::vec((0usize..9, 0usize..9), 0..24),
+    ) {
+        let files: Vec<String> = (0..n).map(|i| format!("src/n{i}.ts")).collect();
+        let mut forward: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (u, v) in raw_edges {
+            let from = files[u % n].clone();
+            let to = files[v % n].clone();
+            let row = forward.entry(from).or_default();
+            if !row.contains(&to) {
+                row.push(to);
+            }
+        }
+        for row in forward.values_mut() {
+            row.sort();
+        }
+        let sccs = codearch::check::strongly_connected_cycles(&forward);
+        let cycles = codearch::check::find_cycles(&forward, None);
+
+        prop_assert_eq!(sccs.is_empty(), cycles.is_empty());
+        for c in &cycles {
+            prop_assert!(c.len() >= 2);
+            prop_assert_eq!(c.first(), c.last());
+            let body = &c[..c.len() - 1];
+            let uniq: HashSet<&String> = body.iter().collect();
+            prop_assert_eq!(uniq.len(), body.len(), "cycle not simple: {:?}", c);
+            let min_node = body.iter().min().unwrap();
+            prop_assert_eq!(&body[0], min_node, "cycle not canonical: {:?}", c);
+            for win in c.windows(2) {
+                let deps = forward.get(&win[0]).expect("source exists");
+                prop_assert!(deps.contains(&win[1]), "phantom edge {} -> {}", win[0], win[1]);
+            }
+        }
+        for win in cycles.windows(2) {
+            prop_assert!((win[0].len(), &win[0]) < (win[1].len(), &win[1]));
+        }
+    }
 }

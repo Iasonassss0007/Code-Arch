@@ -103,6 +103,31 @@ enum Commands {
         #[arg(long)]
         codearch_dir: Option<PathBuf>,
     },
+    Cycles {
+        file: Option<String>,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        limit: Option<u64>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, help = REFRESH_HELP)]
+        refresh: bool,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        codearch_dir: Option<PathBuf>,
+    },
+    Check {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, help = REFRESH_HELP)]
+        refresh: bool,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        codearch_dir: Option<PathBuf>,
+    },
     Mcp {
         #[arg(long, conflicts_with = "no_refresh")]
         refresh: bool,
@@ -361,6 +386,61 @@ fn run_command(command: &Commands) -> i32 {
             };
             emit_outcome(query::answer_impact(&imports, routes.as_ref(), &req, fresh), *json)
         }
+        Commands::Cycles { file, limit, json, refresh, repo, codearch_dir } => {
+            let (repo, dir) = repo_and_dir(repo, codearch_dir);
+            let target = match file.as_deref() {
+                Some(f) => match query::normalize_target(&repo, f) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return 2;
+                    }
+                },
+                None => None,
+            };
+            let fresh = codearch::freshness::resolve(&repo, &dir, *refresh);
+            let text = match query::index_text(&dir, "imports.md", &repo.display().to_string()) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("{e}");
+                    eprintln!("{}", fresh.summary_line());
+                    return 2;
+                }
+            };
+            let forward = query::forward_index(&query::parse_imports(&text));
+            emit_outcome(
+                codearch::check::answer_cycles(&forward, target.as_deref(), limit.map(|l| l as usize), fresh),
+                *json,
+            )
+        }
+        Commands::Check { config, json, refresh, repo, codearch_dir } => {
+            let (repo, dir) = repo_and_dir(repo, codearch_dir);
+            let cfg = match codearch::check::load_config(&repo, config.as_deref()) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            };
+            let fresh = codearch::freshness::resolve(&repo, &dir, *refresh);
+            let text = match query::index_text(&dir, "imports.md", &repo.display().to_string()) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("{e}");
+                    eprintln!("{}", fresh.summary_line());
+                    return 2;
+                }
+            };
+            let forward = query::forward_index(&query::parse_imports(&text));
+            let report = codearch::check::evaluate(&forward, &cfg);
+            if *json {
+                println!("{}", codearch::check::check_json(&report, &fresh));
+            } else {
+                print!("{}", codearch::check::check_text(&report));
+            }
+            eprintln!("{}", fresh.summary_line());
+            if report.ok { 0 } else { 1 }
+        }
         Commands::Mcp { refresh: _, no_refresh, repo, codearch_dir } => {
             let server = codearch::mcp::Server::auto(repo.clone(), codearch_dir.clone()).with_refresh(!*no_refresh);
             let stdin = std::io::stdin();
@@ -502,5 +582,9 @@ mod tests {
         assert!(matches!(cli(&["impact", "src/a.ts", "src/b.ts", "--tests-only", "--depth", "2"]).command, Some(Commands::Impact { tests_only: true, depth: Some(2), .. })));
         assert!(matches!(cli(&["impact", "--diff", "--base", "main", "--json"]).command, Some(Commands::Impact { diff: true, base: Some(_), json: true, .. })));
         assert!(Cli::try_parse_from(["codearch", "impact", "--diff", "src/a.ts"]).is_err());
+        assert!(matches!(cli(&["cycles", "src/a.ts", "--limit", "3", "--json"]).command, Some(Commands::Cycles { file: Some(_), limit: Some(3), json: true, .. })));
+        assert!(matches!(cli(&["cycles"]).command, Some(Commands::Cycles { file: None, limit: None, .. })));
+        assert!(Cli::try_parse_from(["codearch", "cycles", "--limit", "0"]).is_err());
+        assert!(matches!(cli(&["check", "--config", "arch.toml", "--refresh", "--json"]).command, Some(Commands::Check { config: Some(_), refresh: true, json: true, .. })));
     }
 }

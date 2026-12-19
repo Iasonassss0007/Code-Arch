@@ -3,6 +3,7 @@
 
 pub mod agents;
 pub mod cache;
+pub mod check;
 pub mod cluster;
 pub mod confidence;
 pub mod contract;

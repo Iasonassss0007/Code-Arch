@@ -1029,3 +1029,62 @@ fn symbol_importers_traces_ts_and_python_barrels_and_filters_noise() {
         .collect();
     assert_eq!(py_paths, vec!["pkg/__init__.py", "app/login.py"]);
 }
+
+#[test]
+fn cycles_and_check_cli_enforce_boundaries_and_exit_codes() {
+    let scratch = Scratch::new("cycles-check");
+    write_file(
+        &scratch.path.join("src/ui/page.ts"),
+        "import { helper } from './helper';\nimport { query } from '../db/client';\nexport const page = () => helper() + query();\n",
+    );
+    write_file(
+        &scratch.path.join("src/ui/helper.ts"),
+        "import { page } from './page';\nexport const helper = () => page;\n",
+    );
+    write_file(
+        &scratch.path.join("src/db/client.ts"),
+        "export const query = () => 1;\n",
+    );
+    write_file(
+        &scratch.path.join(".codearch.toml"),
+        "max_cycles = 0\n\n[[deny]]\nfrom = \"src/ui/**\"\nto = \"src/db/**\"\nreason = \"UI must go through service layer\"\n",
+    );
+    index(&scratch.path);
+
+    let cyc = query(&scratch.path, &["cycles", "--json"]);
+    assert_eq!(cyc.status.code(), Some(0), "cycles exit: {}", stderr_text(&cyc));
+    let cyc_val: serde_json::Value = serde_json::from_slice(&cyc.stdout).expect("cycles json");
+    assert_eq!(cyc_val["count"], 1);
+    assert_eq!(cyc_val["cycles"], serde_json::json!([["src/ui/helper.ts", "src/ui/page.ts", "src/ui/helper.ts"]]));
+
+    let cyc_clean = query(&scratch.path, &["cycles", "src/db/client.ts"]);
+    assert_eq!(cyc_clean.status.code(), Some(0), "cycles clean exit");
+    assert_eq!(cyc_clean.stdout, b"");
+    assert!(stderr_text(&cyc_clean).contains("no import cycles involving 'src/db/client.ts'"));
+
+    // Check fails with exit code 1 when boundary or max_cycles violated.
+    let fail = query(&scratch.path, &["check", "--json"]);
+    assert_eq!(fail.status.code(), Some(1), "check fail exit: {}", stderr_text(&fail));
+    let fail_val: serde_json::Value = serde_json::from_slice(&fail.stdout).expect("check fail json");
+    assert_eq!(fail_val["ok"], false);
+    assert_eq!(fail_val["violations"].as_array().expect("violations").len(), 1);
+    assert_eq!(fail_val["violations"][0]["from"], "src/ui/page.ts");
+    assert_eq!(fail_val["violations"][0]["to"], "src/db/client.ts");
+    assert_eq!(fail_val["cycle_limit_exceeded"], true);
+
+    // Fix the violation and cycle, re-run with --refresh, check must exit 0.
+    write_file(
+        &scratch.path.join("src/ui/page.ts"),
+        "import { helper } from './helper';\nexport const page = () => helper();\n",
+    );
+    write_file(
+        &scratch.path.join("src/ui/helper.ts"),
+        "export const helper = () => 42;\n",
+    );
+    let pass = query(&scratch.path, &["check", "--refresh", "--json"]);
+    assert_eq!(pass.status.code(), Some(0), "check pass exit: {}", stderr_text(&pass));
+    let pass_val: serde_json::Value = serde_json::from_slice(&pass.stdout).expect("check pass json");
+    assert_eq!(pass_val["ok"], true);
+    assert_eq!(pass_val["violations"].as_array().expect("violations").len(), 0);
+    assert_eq!(pass_val["cycle_limit_exceeded"], false);
+}

@@ -138,6 +138,8 @@ impl Server {
             "importers" | "deps" => self.call_file_tool(id, name, args),
             "route_callers" => self.call_route_callers(id, args),
             "impact" => self.call_impact(id, args),
+            "cycles" => self.call_cycles(id, args),
+            "check" => self.call_check(id, args),
             _ => error_reply(Some(id), -32602, &format!("Unknown tool: {name}")),
         }
     }
@@ -376,6 +378,53 @@ impl Server {
         };
         reply_outcome(id, query::answer_impact(&loaded.reverse, routes.as_deref(), &req, fresh))
     }
+
+    fn call_cycles(&self, id: &serde_json::Value, args: &serde_json::Value) -> serde_json::Value {
+        let path = match args.get("path") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.trim()),
+            _ => return tool_error(id, "cycles 'path' must be a non-empty string"),
+        };
+        let limit = match parse_positive_usize(args.get("limit"), "cycles 'limit'") {
+            Ok(v) => v,
+            Err(msg) => return tool_error(id, &msg),
+        };
+        let (repo, dir) = self.resolve_context(args, path);
+        let target = match path {
+            Some(p) => match query::normalize_target(&repo, p) {
+                Ok(t) => Some(t),
+                Err(e) => return tool_error(id, &e),
+            },
+            None => None,
+        };
+        let fresh = freshness::resolve(&repo, &dir, self.refresh);
+        let loaded = match self.load_imports(&dir, &repo) {
+            Ok(loaded) => loaded,
+            Err(e) => return tool_error(id, &missing_index_error(&e, &fresh)),
+        };
+        reply_outcome(id, crate::check::answer_cycles(&loaded.forward, target.as_deref(), limit, fresh))
+    }
+
+    fn call_check(&self, id: &serde_json::Value, args: &serde_json::Value) -> serde_json::Value {
+        let config_path = match args.get("config") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(PathBuf::from(s.trim())),
+            _ => return tool_error(id, "check 'config' must be a non-empty string"),
+        };
+        let (repo, dir) = self.resolve_context(args, None);
+        let cfg = match crate::check::load_config(&repo, config_path.as_deref()) {
+            Ok(c) => c,
+            Err(e) => return tool_error(id, &e),
+        };
+        let fresh = freshness::resolve(&repo, &dir, self.refresh);
+        let loaded = match self.load_imports(&dir, &repo) {
+            Ok(loaded) => loaded,
+            Err(e) => return tool_error(id, &missing_index_error(&e, &fresh)),
+        };
+        let report = crate::check::evaluate(&loaded.forward, &cfg);
+        let json = crate::check::check_json(&report, &fresh);
+        result_reply(id, serde_json::json!({"content": [{"type": "text", "text": json}]}))
+    }
 }
 
 fn parse_positive_usize(val: Option<&serde_json::Value>, label: &str) -> Result<Option<usize>, String> {
@@ -472,6 +521,29 @@ fn tools_list() -> serde_json::Value {
                         "depth": {"type": "integer", "minimum": 1, "description": "Deepest dependency hop to report."},
                         "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of affected source/test entries to return per list."},
                         "tests_only": {"type": "boolean", "description": "Return only affected test files."},
+                        "repo": repo_prop
+                    }
+                }
+            },
+            {
+                "name": "cycles",
+                "description": "Detects circular import chains across the repository or involving a specific file.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Optional file path to filter cycles involving that file."},
+                        "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of cycles to return."},
+                        "repo": repo_prop
+                    }
+                }
+            },
+            {
+                "name": "check",
+                "description": "Evaluates architecture boundary rules and cycle limits defined in .codearch.toml against the static import graph.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "config": {"type": "string", "description": "Optional path to a .codearch.toml config file (defaults to <repo>/.codearch.toml)."},
                         "repo": repo_prop
                     }
                 }
@@ -679,12 +751,14 @@ mod tests {
         ]);
         assert_eq!(replies.len(), 8);
         assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
-        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 6);
         assert_eq!(
             replies[1]["result"]["tools"][2]["inputSchema"]["oneOf"],
             serde_json::json!([{"required": ["view"]}, {"required": ["path"]}])
         );
         assert_eq!(replies[1]["result"]["tools"][3]["name"], "impact");
+        assert_eq!(replies[1]["result"]["tools"][4]["name"], "cycles");
+        assert_eq!(replies[1]["result"]["tools"][5]["name"], "check");
         let mut hit: serde_json::Value = serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(hit.as_object_mut().unwrap().remove("freshness").unwrap()["state"], "unknown");
         assert_eq!(hit, serde_json::json!({"target": "src/a.ts", "importers": [{"path": "src/b.ts", "depth": 1}, {"path": "src/c.ts", "depth": 1}, {"path": "src/d.ts", "depth": 2}]}));
@@ -862,6 +936,39 @@ mod tests {
             ])
         );
         assert_eq!(replies[1]["result"]["isError"], true);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mcp_cycles_and_check_tools_report_cycles_and_boundary_violations() {
+        let tmp = std::env::temp_dir().join(format!("codearch-mcp-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(repo.join("src/ui")).unwrap();
+        std::fs::create_dir_all(repo.join("src/db")).unwrap();
+        std::fs::write(repo.join("src/ui/a.ts"), "import { b } from './b';\nimport { q } from '../db/pool';\nexport const a = b + q;\n").unwrap();
+        std::fs::write(repo.join("src/ui/b.ts"), "import { a } from './a';\nexport const b = a;\n").unwrap();
+        std::fs::write(repo.join("src/db/pool.ts"), "export const q = 1;\n").unwrap();
+        std::fs::write(
+            repo.join(".codearch.toml"),
+            "max_cycles = 0\n\n[[deny]]\nfrom = \"src/ui/**\"\nto = \"src/db/**\"\nreason = \"no direct DB\"\n",
+        )
+        .unwrap();
+
+        let server = Server::new(repo, Some(tmp.join("state"))).with_refresh(true);
+        let replies = session(&server, &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cycles","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cycles","arguments":{"path":"src/db/pool.ts"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"check","arguments":{}}}"#,
+        ]);
+        let cyc: serde_json::Value = serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(cyc["count"], 1);
+        assert_eq!(cyc["cycles"], serde_json::json!([["src/ui/a.ts", "src/ui/b.ts", "src/ui/a.ts"]]));
+        assert!(replies[1]["result"]["content"][0]["text"].as_str().unwrap().contains("no import cycles involving 'src/db/pool.ts'"));
+        let chk: serde_json::Value = serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(chk["ok"], false);
+        assert_eq!(chk["violations"].as_array().unwrap().len(), 1);
+        assert_eq!(chk["cycle_limit_exceeded"], true);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
