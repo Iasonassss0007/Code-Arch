@@ -1,0 +1,249 @@
+[
+  {
+    "id": "ci_fastapi_route_read_items",
+    "suite": "ci",
+    "repo": "fastapi_template",
+    "task_type": "routes",
+    "prompt": "Which frontend files call the backend route handler `read_items`?",
+    "command": ["callers", "read_items", "--json"],
+    "extract": "route_callers",
+    "expected": ["frontend/src/routes/_layout/items.tsx"]
+  },
+  {
+    "id": "ci_fastapi_route_create_item",
+    "suite": "ci",
+    "repo": "fastapi_template",
+    "task_type": "routes",
+    "prompt": "Which frontend files call the backend route handler `create_item`?",
+    "command": ["callers", "create_item", "--json"],
+    "extract": "route_callers",
+    "expected": ["frontend/src/components/Items/AddItem.tsx"]
+  },
+  {
+    "id": "ci_fastapi_route_update_item",
+    "suite": "ci",
+    "repo": "fastapi_template",
+    "task_type": "routes",
+    "prompt": "Which frontend files call the backend route handler `update_item`?",
+    "command": ["callers", "update_item", "--json"],
+    "extract": "route_callers",
+    "expected": ["frontend/src/components/Items/EditItem.tsx"]
+  },
+  {
+    "id": "ci_fastapi_route_delete_item",
+    "suite": "ci",
+    "repo": "fastapi_template",
+    "task_type": "routes",
+    "prompt": "Which frontend files call the backend route handler `delete_item`?",
+    "command": ["callers", "delete_item", "--json"],
+    "extract": "route_callers",
+    "expected": ["frontend/src/components/Items/DeleteItem.tsx"]
+  },
+  {
+    "id": "ci_fastapi_route_path_items",
+    "suite": "ci",
+    "repo": "fastapi_template",
+    "task_type": "routes",
+    "prompt": "Which backend view handlers serve `/api/v1/items/`?",
+    "command": ["callers", "--path", "/api/v1/items/", "--json"],
+    "extract": "route_views",
+    "expected": ["create_item", "read_items"]
+  },
+  {
+    "id": "ci_fastapi_route_users_me",
+    "suite": "ci",
+    "repo": "fastapi_template",
+    "task_type": "routes",
+    "prompt": "Which frontend files call the backend route handler `read_user_me`?",
+    "command": ["callers", "read_user_me", "--json"],
+    "extract": "route_callers",
+    "expected": ["frontend/src/hooks/useAuth.ts"]
+  },
+  {
+    "id": "ci_fastapi_barrel_items_service",
+    "suite": "ci",
+    "repo": "fastapi_template",
+    "task_type": "barrel_symbols",
+    "prompt": "Which files import the symbol `ItemsService` exported from `frontend/src/client/sdk.gen.ts` (including via barrels)?",
+    "command": ["importers", "frontend/src/client/sdk.gen.ts", "--symbol", "ItemsService", "--json"],
+    "extract": "importers",
+    "expected": [
+      "frontend/src/client/index.ts",
+      "frontend/src/components/Items/AddItem.tsx",
+      "frontend/src/components/Items/DeleteItem.tsx",
+      "frontend/src/components/Items/EditItem.tsx",
+      "frontend/src/routes/_layout/items.tsx"
+    ]
+  },
+  {
+    "id": "ci_fastapi_impact_items_py",
+    "suite": "ci",
+    "repo": "fastapi_template",
+    "task_type": "impact",
+    "prompt": "Which frontend source files are impacted if `backend/app/api/routes/items.py` changes?",
+    "command": ["impact", "backend/app/api/routes/items.py", "--json"],
+    "extract": "affected_source",
+    "expected": [
+      "frontend/src/components/Items/AddItem.tsx",
+      "frontend/src/components/Items/DeleteItem.tsx",
+      "frontend/src/components/Items/EditItem.tsx",
+      "frontend/src/routes/_layout/items.tsx"
+    ]
+  },
+  {
+    "id": "ci_xlang_route_users",
+    "suite": "ci",
+    "repo": "xlang",
+    "task_type": "routes",
+    "prompt": "Which frontend files call the `users` backend route?",
+    "command": ["callers", "users", "--json"],
+    "extract": "route_callers",
+    "expected": ["frontend/api.ts"]
+  },
+  {
+    "id": "ci_xlang_impact_db_py",
+    "suite": "ci",
+    "repo": "xlang",
+    "task_type": "impact",
+    "prompt": "Which source files are impacted when `backend/db.py` changes?",
+    "command": ["impact", "backend/db.py", "--json"],
+    "extract": "affected_source",
+    "expected": ["backend/server.py", "frontend/api.ts", "frontend/list.ts"]
+  },
+  {
+    "id": "ci_mono_importers_util",
+    "suite": "ci",
+    "repo": "mono",
+    "task_type": "barrel_symbols",
+    "prompt": "Which files import `packages/shared/util.ts`?",
+    "command": ["importers", "packages/shared/util.ts", "--json"],
+    "extract": "importers",
+    "expected": ["packages/web/src/index.ts"]
+  },
+  {
+    "id": "ci_tier1_importers_auth_service",
+    "suite": "ci",
+    "repo": "tier1",
+    "task_type": "barrel_symbols",
+    "prompt": "Which files import `src/auth/service.ts`?",
+    "command": ["importers", "src/auth/service.ts", "--json"],
+    "extract": "importers",
+    "expected": ["src/auth/index.ts"]
+  },
+  {
+    "id": "ci_cycles_runtime",
+    "suite": "ci",
+    "repo": "cycles_and_tests",
+    "task_type": "cycles",
+    "prompt": "List all runtime circular import cycles in the repository.",
+    "command": ["cycles", "--json"],
+    "extract": "cycles",
+    "expected": ["src/a.ts -> src/b.ts -> src/a.ts"]
+  },
+  {
+    "id": "ci_affected_tests_b_ts",
+    "suite": "ci",
+    "repo": "cycles_and_tests",
+    "task_type": "affected_tests",
+    "prompt": "Which test files are affected when `src/b.ts` changes?",
+    "command": ["impact", "src/b.ts", "--tests-only", "--json"],
+    "extract": "affected_tests",
+    "expected": ["src/a.test.ts"]
+  },
+  {
+    "id": "real_hono_runtime_cycles",
+    "suite": "real",
+    "repo": "hono",
+    "task_type": "cycles",
+    "prompt": "List all runtime circular import chains in Hono (excluding TypeScript type-only imports).",
+    "command": ["cycles", "--json"],
+    "extract": "cycles",
+    "expected": [
+      "src/jsx/base.ts -> src/jsx/context.ts -> src/jsx/base.ts",
+      "src/jsx/base.ts -> src/jsx/intrinsic-element/components.ts -> src/jsx/base.ts",
+      "src/jsx/components.ts -> src/jsx/streaming.ts -> src/jsx/components.ts",
+      "src/jsx/context.ts -> src/jsx/dom/context.ts -> src/jsx/context.ts",
+      "src/jsx/dom/render.ts -> src/jsx/hooks/index.ts -> src/jsx/dom/render.ts"
+    ]
+  },
+  {
+    "id": "real_hono_affected_tests_cookie",
+    "suite": "real",
+    "repo": "hono",
+    "task_type": "affected_tests",
+    "prompt": "Which depth-1 test files directly test `src/utils/cookie.ts`?",
+    "command": ["impact", "src/utils/cookie.ts", "--depth", "1", "--tests-only", "--json"],
+    "extract": "affected_tests",
+    "expected": [
+      "src/client/client.test.ts",
+      "src/utils/cookie.test.ts"
+    ]
+  },
+  {
+    "id": "real_commerce_importers_product_fragment_d1",
+    "suite": "real",
+    "repo": "commerce",
+    "task_type": "impact",
+    "prompt": "Which files directly (depth 1) import `lib/shopify/fragments/product.ts`?",
+    "command": ["importers", "lib/shopify/fragments/product.ts", "--depth", "1", "--json"],
+    "extract": "importers",
+    "expected": [
+      "lib/shopify/fragments/cart.ts",
+      "lib/shopify/queries/collection.ts",
+      "lib/shopify/queries/product.ts"
+    ]
+  },
+  {
+    "id": "real_paperless_route_statistics",
+    "suite": "real",
+    "repo": "paperless-ngx",
+    "task_type": "routes",
+    "prompt": "Which Angular frontend files call the Django `StatisticsView` route?",
+    "command": ["callers", "StatisticsView", "--json"],
+    "extract": "route_callers",
+    "expected": [
+      "src-ui/src/app/components/dashboard/widgets/statistics-widget/statistics-widget.component.ts"
+    ]
+  },
+  {
+    "id": "real_paperless_route_correspondent",
+    "suite": "real",
+    "repo": "paperless-ngx",
+    "task_type": "routes",
+    "prompt": "Which Angular frontend files call the Django `CorrespondentViewSet` route?",
+    "command": ["callers", "CorrespondentViewSet", "--json"],
+    "extract": "route_callers",
+    "expected": [
+      "src-ui/src/app/components/common/edit-dialog/workflow-edit-dialog/workflow-edit-dialog.component.ts",
+      "src-ui/src/app/services/rest/correspondent.service.ts"
+    ]
+  },
+  {
+    "id": "real_typedi_barrel_service_decorator",
+    "suite": "real",
+    "repo": "typedi",
+    "task_type": "barrel_symbols",
+    "prompt": "Which files import `Service` exported from `src/decorators/service.decorator.ts` (including through the `src/index.ts` barrel)?",
+    "command": ["importers", "src/decorators/service.decorator.ts", "--symbol", "Service", "--json"],
+    "extract": "importers",
+    "expected": [
+      "src/index.ts",
+      "test/Container.spec.ts",
+      "test/decorators/Inject.spec.ts",
+      "test/decorators/Service.spec.ts",
+      "test/eager-loading-services.spec.ts",
+      "test/github-issues/102/issue-102.spec.ts",
+      "test/github-issues/112/issue-112.spec.ts",
+      "test/github-issues/151/issue-151.spect.ts",
+      "test/github-issues/157/issue-157.spec.ts",
+      "test/github-issues/40/issue-40.spec.ts",
+      "test/github-issues/41/issue-41.spec.ts",
+      "test/github-issues/42/issue-42.spec.ts",
+      "test/github-issues/48/issue-48.spec.ts",
+      "test/github-issues/53/issue-53.spec.ts",
+      "test/github-issues/56/issue-56.spec.ts",
+      "test/github-issues/61/issue-61.spec.ts",
+      "test/github-issues/87/issue-87.spec.ts"
+    ]
+  }
+]

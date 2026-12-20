@@ -1,6 +1,6 @@
 ---
 name: codearch
-description: Static code-graph lookups for TS/JS/Vue/Svelte and Python repos — file/symbol importers (barrel-aware), deps, backend-to-frontend route callers (Django/Flask/FastAPI/Express/Hono/Fastify/Next.js/NestJS), blast radius / affected tests, import cycles, and .codearch.toml boundary checks.
+description: Static code-graph lookups for TS/JS/Vue/Svelte, Python, Go, and Rust repos — file/symbol importers (barrel-aware), deps, backend-to-frontend route callers (Django/Flask/FastAPI/Express/Hono/Fastify/Next.js/NestJS/Go/Rust), blast radius / affected tests, import cycles, and .codearch.toml boundary checks.
 ---
 
 # codearch
@@ -10,15 +10,15 @@ Prefer MCP tools when connected (auto-indexes outside the repo; always returns J
 - `deps(path, limit?)` — first-party files imported by a file
 - `route_callers(view? | path?, limit?)` — frontend callers of a backend route + direct importers
 - `impact(paths?, base?, depth?, limit?, tests_only?)` — affected source, tests, and routes (defaults to `git diff`)
-- `cycles(path?, limit?)` — circular import chains globally or involving a file
-- `check(config?, limit?)` — verify `.codearch.toml` boundary deny rules and `max_cycles`
+- `cycles(path?, include_types?, limit?)` — circular import chains globally or involving a file (excludes TS type-only imports by default)
+- `check(config?, include_types?, limit?)` — verify `.codearch.toml` boundary deny rules and `max_cycles`
 
 CLI fallback (`codearch <subcommand> --refresh --json`; add `--limit N` to bound output):
 - `codearch importers <file> [--symbol <Name>] [--depth 1] [--limit N] --refresh --json`
 - `codearch deps <file> [--limit N] --refresh --json`
 - `codearch callers <View> | --path <route> [--limit N] --refresh --json`
 - `codearch impact [files... | --diff [--base main]] [--tests-only] [--limit N] --refresh --json`
-- `codearch cycles [file] [--limit N] --refresh --json`
-- `codearch check [--config .codearch.toml] [--limit N] --refresh --json`
+- `codearch cycles [file] [--include-types] [--limit N] --refresh --json`
+- `codearch check [--config .codearch.toml] [--include-types] [--limit N] --refresh --json`
 
-Use grep instead for literal text, in-file symbol usages, or languages outside TS/JS/Python.
+Use grep instead for literal text, in-file symbol usages, or languages outside TS/JS/Vue/Svelte/Python/Go/Rust.

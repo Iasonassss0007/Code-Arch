@@ -1,0 +1,28 @@
+[package]
+name = "codearch-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+codearch = { path = ".." }
+
+[[bin]]
+name = "mcp_handle_line"
+path = "fuzz_targets/mcp_handle_line.rs"
+doc = false
+
+[[bin]]
+name = "uri_decode"
+path = "fuzz_targets/uri_decode.rs"
+doc = false
+
+[[bin]]
+name = "parse_adversarial"
+path = "fuzz_targets/parse_adversarial.rs"
+doc = false

@@ -1438,4 +1438,250 @@ proptest! {
             prop_assert!((win[0].len(), &win[0]) < (win[1].len(), &win[1]));
         }
     }
+
+    /// Differential test: Vue and Svelte SFC `<script>` extraction must match parsing
+    /// the inner TypeScript/JavaScript directly (refs, symbols, bindings, type_only_specs).
+    #[test]
+    fn prop_vue_svelte_sfc_matches_script_parse(
+        is_vue in any::<bool>(),
+        is_ts in any::<bool>(),
+        specs in prop::collection::vec("[a-z]{2,6}", 1..4),
+        sym in "[A-Z][a-z]{3,8}",
+        type_only in any::<bool>(),
+    ) {
+        let mut script = String::new();
+        for (i, s) in specs.iter().enumerate() {
+            if type_only && is_ts && i == 0 {
+                script.push_str(&format!("import type {{ T{i} }} from './{s}';\n"));
+            } else {
+                script.push_str(&format!("import {{ v{i} }} from './{s}';\n"));
+            }
+        }
+        script.push_str(&format!("export function {sym}() {{ return 1; }}\n"));
+        let lang_attr = if is_ts { " lang=\"ts\"" } else { "" };
+        let sfc = if is_vue {
+            format!("<template><div>{{{{ ok }}}}</div></template>\n<script setup{lang_attr}>\n{script}</script>\n<style>.x{{}}</style>\n")
+        } else {
+            format!("<script{lang_attr}>\n{script}</script>\n<main><p>hi</p></main>\n")
+        };
+        let sfc_lang = if is_vue { Language::Vue } else { Language::Svelte };
+        let inner_lang = if is_ts { Language::Ts } else { Language::Js };
+        let mut p1 = parse::Parsers::new();
+        let mut p2 = parse::Parsers::new();
+        let got = parse::parse_one(&mut p1, 0, sfc_lang, &sfc);
+        let want = parse::parse_one(&mut p2, 0, inner_lang, &script);
+        let got_specs: Vec<&str> = got.refs.iter().map(|r| r.specifier.as_str()).collect();
+        let want_specs: Vec<&str> = want.refs.iter().map(|r| r.specifier.as_str()).collect();
+        prop_assert_eq!(got_specs, want_specs);
+        prop_assert_eq!(got.bindings, want.bindings);
+        prop_assert_eq!(got.type_only_specs, want.type_only_specs);
+        let got_syms: Vec<&str> = got.symbols.iter().map(|s| s.name.as_str()).collect();
+        let want_syms: Vec<&str> = want.symbols.iter().map(|s| s.name.as_str()).collect();
+        prop_assert_eq!(got_syms, want_syms);
+    }
+
+    /// Differential oracle: `query::impact` must match an independent brute-force
+    /// reverse-dependency + cross-language route BFS oracle on arbitrary cyclic graphs.
+    #[test]
+    fn prop_impact_matches_bruteforce_bfs_oracle(
+        n in 2usize..10,
+        edges in prop::collection::vec((0usize..10, 0usize..10), 0..24),
+        changed_idx in prop::collection::vec(0usize..10, 1..4),
+        route_pairs in prop::collection::vec((0usize..10, 0usize..10), 0..4),
+        max_depth in prop::option::of(1usize..5),
+    ) {
+        let files: Vec<String> = (0..n)
+            .map(|i| {
+                if i % 3 == 0 {
+                    format!("src/f{i}.test.ts")
+                } else {
+                    format!("src/f{i}.ts")
+                }
+            })
+            .collect();
+        let mut reverse: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (a, b) in edges {
+            let target = files[a % n].clone();
+            let importer = files[b % n].clone();
+            let row = reverse.entry(target).or_default();
+            if !row.contains(&importer) {
+                row.push(importer);
+            }
+        }
+        for row in reverse.values_mut() {
+            row.sort();
+        }
+        let mut routes: BTreeMap<String, Vec<query::RouteEntry>> = BTreeMap::new();
+        for (idx, (be, fe)) in route_pairs.into_iter().enumerate() {
+            let be_file = files[be % n].clone();
+            let fe_file = files[fe % n].clone();
+            routes.entry(format!("view_{idx}")).or_default().push(query::RouteEntry {
+                file: be_file,
+                routes: vec![format!("api/r{idx}")],
+                callers: vec![fe_file],
+            });
+        }
+        let mut changed: Vec<String> = changed_idx.into_iter().map(|i| files[i % n].clone()).collect();
+        changed.sort();
+        changed.dedup();
+
+        // Independent brute-force BFS reference oracle.
+        let changed_set: HashSet<String> = changed.iter().cloned().collect();
+        let mut dist: BTreeMap<String, usize> = BTreeMap::new();
+        let mut q: std::collections::VecDeque<(String, usize)> = std::collections::VecDeque::new();
+        for c in &changed {
+            dist.insert(c.clone(), 0);
+            q.push_back((c.clone(), 0));
+        }
+        while let Some((cur, d)) = q.pop_front() {
+            if max_depth.is_some_and(|cap| d >= cap) {
+                continue;
+            }
+            let next_d = d + 1;
+            if let Some(imps) = reverse.get(&cur) {
+                for imp in imps {
+                    if !dist.contains_key(imp) {
+                        dist.insert(imp.clone(), next_d);
+                        q.push_back((imp.clone(), next_d));
+                    }
+                }
+            }
+            for entries in routes.values() {
+                for e in entries {
+                    if e.file == cur {
+                        for caller in &e.callers {
+                            if !dist.contains_key(caller) {
+                                dist.insert(caller.clone(), next_d);
+                                q.push_back((caller.clone(), next_d));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut oracle_src: Vec<(String, usize)> = Vec::new();
+        let mut oracle_tests: Vec<(String, usize)> = Vec::new();
+        for (p, d) in dist {
+            if codearch::inventory::is_test_path(&p) {
+                oracle_tests.push((p, d));
+            } else if !changed_set.contains(&p) && d > 0 {
+                oracle_src.push((p, d));
+            }
+        }
+        oracle_src.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
+        oracle_tests.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
+
+        let got = query::compute_impact(&reverse, Some(&routes), &changed, max_depth);
+        prop_assert_eq!(got.affected_source, oracle_src);
+        prop_assert_eq!(got.affected_tests, oracle_tests);
+    }
+
+    /// Adversarial MCP JSON-RPC input: `Server::serve` (`handle_line`) must never panic on
+    /// arbitrary garbage, and malformed JSON always yields JSON-RPC `-32700` Parse error.
+    #[test]
+    fn prop_mcp_handle_line_never_panics_and_keeps_protocol_errors(
+        raw in "\\PC{0,160}",
+        method in "[a-z_/]{1,24}",
+    ) {
+        let srv = codearch::mcp::Server::auto(None, None);
+        let input = format!("{raw}\n");
+        let mut out = Vec::new();
+        srv.serve(std::io::Cursor::new(input.as_bytes()), &mut out);
+        if !raw.trim().is_empty() && serde_json::from_str::<serde_json::Value>(&raw).is_err() {
+            let line = String::from_utf8(out).expect("utf8 reply");
+            let v: serde_json::Value = serde_json::from_str(line.trim()).expect("json error reply");
+            prop_assert_eq!(v["error"]["code"].as_i64(), Some(-32700));
+        }
+
+        // Unknown method always produces -32601 (never panics or silently drops).
+        if !matches!(method.as_str(), "initialize" | "tools/list" | "tools/call" | "server/discover" | "ping")
+            && !method.starts_with("notifications/")
+        {
+            let req = serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": method});
+            let mut out2 = Vec::new();
+            srv.serve(std::io::Cursor::new(format!("{req}\n").into_bytes()), &mut out2);
+            let v: serde_json::Value = serde_json::from_slice(&out2).expect("json error reply");
+            prop_assert_eq!(v["error"]["code"].as_i64(), Some(-32601));
+        }
+    }
+
+    /// Adversarial parser panic-freedom across all supported languages (TS/JS/Python/Vue/Svelte/Go/Rust).
+    #[test]
+    fn prop_parse_adversarial_never_panics_all_languages(
+        src in "\\PC{0,120}",
+        lang_idx in 0usize..9,
+    ) {
+        let lang = [
+            Language::Ts,
+            Language::Tsx,
+            Language::Js,
+            Language::Jsx,
+            Language::Python,
+            Language::Vue,
+            Language::Svelte,
+            Language::Go,
+            Language::Rust,
+        ][lang_idx];
+        let mut p = parse::Parsers::new();
+        let _ = parse::parse_one(&mut p, 0, lang, &src);
+    }
+}
+
+#[test]
+fn windows_and_path_invariants_unc_drive_crlf_and_uri() {
+    // 1. `inventory::canonical_root` strips Windows UNC `\\?\` prefix cleanly.
+    let tmp = std::env::temp_dir().join(format!("codearch-winpath-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("src")).expect("mkdir");
+    let canon = codearch::inventory::canonical_root(&tmp).expect("canonical_root");
+    assert!(
+        !canon.to_string_lossy().starts_with(r"\\?\"),
+        "UNC prefix leaked: {}",
+        canon.display()
+    );
+
+    // 2. CRLF vs LF parse parity across TS, Python, Go, and Rust.
+    let samples = [
+        (Language::Ts, "import { a } from './a';\nexport function run() { return a; }\n"),
+        (Language::Python, "from . import helper\n@app.get('/api/items')\ndef list_items():\n    return helper\n"),
+        (Language::Go, "package main\nimport \"github.com/acme/x/auth\"\nfunc Run() { auth.Check() }\n"),
+        (Language::Rust, "use crate::types::FileId;\npub fn run() -> usize { 1 }\n"),
+    ];
+    let mut parsers = parse::Parsers::new();
+    for (lang, lf) in samples {
+        let crlf = lf.replace('\n', "\r\n");
+        let a = parse::parse_one(&mut parsers, 0, lang, lf);
+        let b = parse::parse_one(&mut parsers, 0, lang, &crlf);
+        assert_eq!(a.refs, b.refs, "CRLF ref mismatch for {lang:?}");
+        assert_eq!(a.symbols, b.symbols, "CRLF symbol mismatch for {lang:?}");
+        assert_eq!(a.routes, b.routes, "CRLF route mismatch for {lang:?}");
+    }
+
+    // 3. MCP initialize accepts Windows drive-letter `file:///C:/...` and percent-encoded paths.
+    let space_dir = tmp.join("my repo");
+    std::fs::create_dir_all(space_dir.join("src")).expect("mkdir space_dir");
+    std::fs::write(space_dir.join("src/a.ts"), "export const a = 1;\n").expect("write a.ts");
+    std::fs::write(space_dir.join("src/b.ts"), "import { a } from './a';\nexport const b = a;\n").expect("write b.ts");
+    let norm = space_dir.canonicalize().expect("canon").to_string_lossy().replace('\\', "/");
+    let stripped = norm.strip_prefix("//?/").unwrap_or(&norm);
+    let encoded = stripped.replace(' ', "%20");
+    let uri = if encoded.starts_with('/') { format!("file://{encoded}") } else { format!("file:///{encoded}") };
+    let cache = tmp.join("ext-cache");
+    let srv = codearch::mcp::Server::auto(None, None).with_cache_base(cache);
+    let reqs = format!(
+        "{}\n{}\n",
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","rootUri":uri,"capabilities":{}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"importers","arguments":{"path":"src/a.ts"}}}),
+    );
+    let mut out = Vec::new();
+    srv.serve(std::io::Cursor::new(reqs.into_bytes()), &mut out);
+    let lines: Vec<serde_json::Value> = String::from_utf8(out)
+        .expect("utf8")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("json"))
+        .collect();
+    let body: serde_json::Value = serde_json::from_str(lines[1]["result"]["content"][0]["text"].as_str().expect("text")).expect("payload");
+    assert_eq!(body["importers"][0]["path"], "src/b.ts", "URI with spaces/drive failed: {body}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

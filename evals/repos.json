@@ -1,0 +1,46 @@
+{
+  "fixtures": {
+    "fastapi_template": {
+      "path": "tests/fixtures/fastapi_template",
+      "kind": "in_repo"
+    },
+    "xlang": {
+      "path": "tests/fixtures/xlang",
+      "kind": "in_repo"
+    },
+    "mono": {
+      "path": "tests/fixtures/mono",
+      "kind": "in_repo"
+    },
+    "tier1": {
+      "path": "tests/fixtures/tier1",
+      "kind": "in_repo"
+    },
+    "cycles_and_tests": {
+      "path": "evals/fixtures/cycles_and_tests",
+      "kind": "in_repo"
+    }
+  },
+  "external": {
+    "hono": {
+      "url": "https://github.com/honojs/hono.git",
+      "commit": "e7b38ee42bfa41f20194ad20fb949b625346be62",
+      "local_path": "eval/repos/hono"
+    },
+    "commerce": {
+      "url": "https://github.com/vercel/commerce.git",
+      "commit": "3761e52e60df9c6a316e067dbfd7032e494d3634",
+      "local_path": "eval/repos/commerce"
+    },
+    "typedi": {
+      "url": "https://github.com/typestack/typedi.git",
+      "commit": "7c6ac12a3de8507b1306f761942562f15375ed1f",
+      "local_path": "eval/repos/typedi"
+    },
+    "paperless-ngx": {
+      "url": "https://github.com/paperless-ngx/paperless-ngx.git",
+      "commit": "1f374cd65652ff8991f1d7e1efe49354876ac5c2",
+      "local_path": "eval/repos/paperless-ngx"
+    }
+  }
+}

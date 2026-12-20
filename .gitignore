@@ -1,2 +1,4 @@
 target/
 .codearch/
+verify-artifacts/
+formal/freshness/*_TTrace_*

@@ -1,0 +1,12 @@
+{
+  "ci": {
+    "tasks": 14,
+    "min_f1": 1.0,
+    "min_exact": 1.0
+  },
+  "real": {
+    "tasks": 6,
+    "min_f1": 1.0,
+    "min_exact": 1.0
+  }
+}

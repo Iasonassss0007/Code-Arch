@@ -1,0 +1,42 @@
+name: nightly-verification
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  fuzz-smoke:
+    name: cargo-fuzz smoke (nightly)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-fuzz (pinned)
+        run: cargo install --locked cargo-fuzz --version 0.12.0
+      - name: Fuzz MCP handle_line (15s)
+        run: cargo +nightly fuzz run mcp_handle_line -- -max_total_time=15
+      - name: Fuzz URI decode (15s)
+        run: cargo +nightly fuzz run uri_decode -- -max_total_time=15
+      - name: Fuzz adversarial parser (15s)
+        run: cargo +nightly fuzz run parse_adversarial -- -max_total_time=15
+
+  mutants:
+    name: cargo-mutants (core modules)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-mutants (pinned)
+        run: cargo install --locked cargo-mutants --version 25.3.1
+      - name: Run mutation tests on core modules
+        run: >-
+          cargo mutants --timeout 120
+          -f src/resolve.rs
+          -f src/query.rs
+          -f src/contract.rs
+          -f src/freshness.rs
+          -f src/agents.rs
+          -f src/check.rs
