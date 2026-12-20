@@ -136,18 +136,30 @@ struct FileRes {
     excluded_refs: usize,
 }
 
-fn resolve_file<'a>(
-    p: &'a FileParse,
-    inv: &Inventory,
-    mappings: &PathMappings,
-    py_roots: &[String],
-    py_local: &FastSet<&str>,
-    index: &FileIndex<'_>,
-    buf: &mut String,
-) -> FileRes {
+struct ResolveCtx<'a> {
+    inv: &'a Inventory,
+    mappings: &'a PathMappings,
+    py_roots: &'a [String],
+    py_local: &'a FastSet<&'a str>,
+    index: &'a FileIndex<'a>,
+    go_dir_files: &'a FastMap<&'a str, Vec<FileId>>,
+    go_dir_symbols: &'a FastMap<(&'a str, &'a str), Vec<FileId>>,
+    rust_crate_roots: &'a [(String, String)],
+}
+
+fn resolve_file<'a>(p: &'a FileParse, ctx: &ResolveCtx<'a>, buf: &mut String) -> FileRes {
+    let (inv, mappings, py_roots, py_local, index) =
+        (ctx.inv, ctx.mappings, ctx.py_roots, ctx.py_local, ctx.index);
     let from = p.file;
+    let lang = inv.get(from).language;
+    if lang.is_go() {
+        return resolve_go_file(p, ctx);
+    }
+    if lang.is_rust() {
+        return resolve_rust_file(p, ctx, buf);
+    }
     let from_dir = inv.get(from).dir();
-    let is_py = inv.get(from).language.is_python();
+    let is_py = lang.is_python();
     let mut fr = FileRes { file: from, ..Default::default() };
     let track_specs = !p.bindings.is_empty();
     let has_type_only = !p.type_only_specs.is_empty();
@@ -295,6 +307,277 @@ fn resolve_file<'a>(
     fr
 }
 
+fn resolve_go_file<'a>(p: &'a FileParse, ctx: &ResolveCtx<'a>) -> FileRes {
+    let from = p.file;
+    let from_rec = ctx.inv.get(from);
+    let from_dir = from_rec.dir();
+    let mut fr = FileRes { file: from, ..Default::default() };
+
+    let mut alias_by_spec: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (alias, spec) in &p.go_imports {
+        alias_by_spec.entry(spec.as_str()).or_default().push(alias.as_str());
+    }
+    let mut sels_by_alias: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (alias, sym) in &p.go_selectors {
+        sels_by_alias.entry(alias.as_str()).or_default().push(sym.as_str());
+    }
+
+    let mut push_edge = |to: FileId| {
+        if to != from && !fr.edges.contains(&(from, to)) {
+            fr.edges.push((from, to));
+        }
+    };
+
+    for r in &p.refs {
+        let spec = r.specifier.as_str();
+        let matched_dir = ctx.mappings.go_modules.iter().find_map(|(mod_path, mod_dir)| {
+            if spec == mod_path {
+                Some(mod_dir.clone())
+            } else {
+                spec.strip_prefix(mod_path.as_str())
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .map(|sub| if mod_dir.is_empty() { sub.to_string() } else { format!("{mod_dir}/{sub}") })
+            }
+        });
+        let Some(pkg_dir) = matched_dir else {
+            fr.externals.push(spec.to_string());
+            continue;
+        };
+        fr.attempts += 1;
+        let Some(dir_files) = ctx.go_dir_files.get(pkg_dir.as_str()) else {
+            let abs_dir = if pkg_dir.is_empty() { ctx.inv.root.clone() } else { ctx.inv.root.join(&pkg_dir) };
+            if abs_dir.is_dir() {
+                fr.excluded_refs += 1;
+            } else {
+                fr.unresolved.push((from, spec.to_string()));
+            }
+            continue;
+        };
+        fr.hits += 1;
+        let mut matched_any_sym = false;
+        if let Some(aliases) = alias_by_spec.get(spec) {
+            for &alias in aliases {
+                if let Some(syms) = sels_by_alias.get(alias) {
+                    for &sym in syms {
+                        if let Some(defs) = ctx.go_dir_symbols.get(&(pkg_dir.as_str(), sym)) {
+                            for &to in defs {
+                                if to != from {
+                                    push_edge(to);
+                                    fr.symbol_edges.push((from, to, sym.to_string(), None));
+                                    matched_any_sym = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !matched_any_sym {
+            for &to in dir_files {
+                if to != from {
+                    push_edge(to);
+                    fr.symbol_edges.push((from, to, "*".into(), None));
+                }
+            }
+        }
+    }
+
+    // White-box Go tests (`*_test.go` in `package foo`, not `package foo_test`) test same-directory
+    // non-test `.go` files without an explicit import statement.
+    if from_rec.class == crate::types::FileClass::Test
+        && p.go_package.as_deref().is_some_and(|pkg| !pkg.ends_with("_test"))
+        && let Some(dir_files) = ctx.go_dir_files.get(from_dir)
+    {
+        for &to in dir_files {
+            if to != from {
+                push_edge(to);
+                fr.symbol_edges.push((from, to, "*".into(), None));
+            }
+        }
+    }
+
+    if fr.edges.len() > 1 {
+        fr.edges.sort_unstable();
+    }
+    fr
+}
+
+fn lookup_rust_mod(dir: &str, name: &str, index: &FileIndex<'_>, buf: &mut String) -> Option<FileId> {
+    buf.clear();
+    if !dir.is_empty() {
+        buf.push_str(dir);
+        buf.push('/');
+    }
+    buf.push_str(name);
+    buf.push_str(".rs");
+    if let Some(id) = index.get(buf.as_str()) {
+        return Some(id);
+    }
+    let len = buf.len() - 3;
+    buf.truncate(len);
+    buf.push_str("/mod.rs");
+    index.get(buf.as_str())
+}
+
+fn lookup_rust_crate_root(src_dir: &str, index: &FileIndex<'_>, buf: &mut String) -> Option<FileId> {
+    for leaf in ["lib.rs", "main.rs"] {
+        buf.clear();
+        if !src_dir.is_empty() {
+            buf.push_str(src_dir);
+            buf.push('/');
+        }
+        buf.push_str(leaf);
+        if let Some(id) = index.get(buf.as_str()) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn resolve_rust_path_in_dir(
+    base_dir: &str,
+    segs: &[&str],
+    index: &FileIndex<'_>,
+    buf: &mut String,
+) -> Option<FileId> {
+    // Walk longest matching module prefix (e.g. `parse::FileParse` -> `src/parse.rs`).
+    for len in (1..=segs.len()).rev() {
+        let mut dir = base_dir.to_string();
+        for &part in &segs[..len - 1] {
+            if !dir.is_empty() {
+                dir.push('/');
+            }
+            dir.push_str(part);
+        }
+        if let Some(id) = lookup_rust_mod(&dir, segs[len - 1], index, buf) {
+            return Some(id);
+        }
+    }
+    // Fallback to the module/crate root itself (e.g. `use crate::Options` defined in `src/lib.rs`,
+    // or `use super::Thing` defined in `parent.rs` / `parent/mod.rs`).
+    if let Some((parent, leaf)) = base_dir.rsplit_once('/')
+        && let Some(id) = lookup_rust_mod(parent, leaf, index, buf)
+    {
+        return Some(id);
+    }
+    if !base_dir.is_empty()
+        && let Some(id) = lookup_rust_mod("", base_dir, index, buf)
+    {
+        return Some(id);
+    }
+    lookup_rust_crate_root(base_dir, index, buf)
+}
+
+fn resolve_rust_file<'a>(p: &'a FileParse, ctx: &ResolveCtx<'a>, buf: &mut String) -> FileRes {
+    let from = p.file;
+    let from_rec = ctx.inv.get(from);
+    let from_rel = from_rec.rel.as_str();
+    let from_dir = from_rec.dir();
+    let from_stem = from_rec.stem();
+    let mut fr = FileRes { file: from, ..Default::default() };
+
+    let owning_src_dir: &str = ctx
+        .rust_crate_roots
+        .iter()
+        .find(|(cdir, _)| cdir.is_empty() || from_rel.starts_with(&format!("{cdir}/")))
+        .map(|(_, sdir)| sdir.as_str())
+        .unwrap_or_else(|| if ctx.index.get("src/lib.rs").is_some() || ctx.index.get("src/main.rs").is_some() { "src" } else { "" });
+
+    let current_mod_dir = if matches!(from_stem, "lib" | "main" | "mod") {
+        from_dir.to_string()
+    } else if from_dir.is_empty() {
+        from_stem.to_string()
+    } else {
+        format!("{from_dir}/{from_stem}")
+    };
+
+    let track_specs = !p.bindings.is_empty();
+    let mut spec_targets: FastMap<&'a str, FileId> = FastMap::default();
+    let mut push_edge = |to: FileId, spec: &'a str| {
+        if to != from {
+            if track_specs {
+                spec_targets.entry(spec).or_insert(to);
+            }
+            if !fr.edges.contains(&(from, to)) {
+                fr.edges.push((from, to));
+            }
+        }
+    };
+
+    for r in &p.refs {
+        let spec = r.specifier.as_str();
+        if let Some(mod_name) = spec.strip_prefix("mod:") {
+            fr.attempts += 1;
+            let hit = lookup_rust_mod(&current_mod_dir, mod_name, ctx.index, buf)
+                .or_else(|| lookup_rust_mod(from_dir, mod_name, ctx.index, buf));
+            match hit {
+                Some(to) => {
+                    fr.hits += 1;
+                    push_edge(to, spec);
+                }
+                None => fr.unresolved.push((from, spec.to_string())),
+            }
+            continue;
+        }
+        let segs: Vec<&str> = spec.split("::").filter(|s| !s.is_empty()).collect();
+        if segs.is_empty() {
+            continue;
+        }
+        let first = segs[0];
+        let (base_dir, rest): (String, &[&str]) = if first == "crate" {
+            (owning_src_dir.to_string(), &segs[1..])
+        } else if first == "self" {
+            (current_mod_dir.clone(), &segs[1..])
+        } else if first == "super" {
+            let mut dir = current_mod_dir.clone();
+            let mut idx = 0;
+            while idx < segs.len() && segs[idx] == "super" {
+                if dir == owning_src_dir {
+                    idx += 1;
+                    continue;
+                }
+                dir = dir.rsplit_once('/').map_or_else(String::new, |(parent, _)| parent.to_string());
+                idx += 1;
+            }
+            (dir, &segs[idx..])
+        } else if let Some((_, crate_src)) = ctx.mappings.rust_crates.iter().find(|(cname, _)| cname == first) {
+            (crate_src.clone(), &segs[1..])
+        } else if lookup_rust_mod(&current_mod_dir, first, ctx.index, buf).is_some() {
+            // Bare relative submodule import inside `mod.rs` / `lib.rs` (e.g. `mod item; pub use item::Item;`).
+            (current_mod_dir.clone(), &segs[..])
+        } else {
+            fr.externals.push(first.to_string());
+            continue;
+        };
+
+        fr.attempts += 1;
+        let hit = if rest.is_empty() {
+            lookup_rust_crate_root(&base_dir, ctx.index, buf)
+        } else {
+            resolve_rust_path_in_dir(&base_dir, rest, ctx.index, buf)
+        };
+        match hit {
+            Some(to) => {
+                fr.hits += 1;
+                push_edge(to, spec);
+            }
+            None => fr.unresolved.push((from, spec.to_string())),
+        }
+    }
+
+    if track_specs {
+        for b in &p.bindings {
+            if let Some(&to) = spec_targets.get(b.specifier.as_str()) {
+                fr.symbol_edges.push((from, to, b.imported.clone(), b.exported.clone()));
+            }
+        }
+    }
+    if fr.edges.len() > 1 {
+        fr.edges.sort_unstable();
+    }
+    fr
+}
+
 pub fn resolve_all(inv: &Inventory, parsed: &[FileParse], mappings: &PathMappings, package_dirs: &[String]) -> Resolution {
     let index = FileIndex::build(inv);
     let top_py = top_python_packages(inv);
@@ -304,19 +587,63 @@ pub fn resolve_all(inv: &Inventory, parsed: &[FileParse], mappings: &PathMapping
         .map(|d| d.rsplit('/').next().unwrap_or(d))
         .collect();
 
+    let mut go_dir_files: FastMap<&str, Vec<FileId>> = FastMap::default();
+    let mut go_dir_symbols: FastMap<(&str, &str), Vec<FileId>> = FastMap::default();
+    for p in parsed {
+        let rec = inv.get(p.file);
+        if rec.language.is_go() && rec.class != crate::types::FileClass::Test {
+            let dir = rec.dir();
+            go_dir_files.entry(dir).or_default().push(p.file);
+            for s in &p.symbols {
+                if s.exported {
+                    go_dir_symbols.entry((dir, s.name.as_str())).or_default().push(p.file);
+                }
+            }
+        }
+    }
+    for v in go_dir_files.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
+    for v in go_dir_symbols.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
+
+    let mut rust_crate_roots: Vec<(String, String)> = mappings
+        .rust_crates
+        .iter()
+        .map(|(_, src_dir)| {
+            let crate_dir = src_dir
+                .strip_suffix("/src")
+                .or_else(|| if src_dir == "src" { Some("") } else { None })
+                .unwrap_or(src_dir.as_str())
+                .to_string();
+            (crate_dir, src_dir.clone())
+        })
+        .collect();
+    rust_crate_roots.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.cmp(b)));
+    rust_crate_roots.dedup();
+
+    let ctx = ResolveCtx {
+        inv,
+        mappings,
+        py_roots: &py_roots,
+        py_local: &py_local,
+        index: &index,
+        go_dir_files: &go_dir_files,
+        go_dir_symbols: &go_dir_symbols,
+        rust_crate_roots: &rust_crate_roots,
+    };
+
     let per_file: Vec<FileRes> = if parsed.len() >= 256 {
         parsed
             .par_iter()
-            .map_init(|| String::with_capacity(128), |buf, p| {
-                resolve_file(p, inv, mappings, &py_roots, &py_local, &index, buf)
-            })
+            .map_init(|| String::with_capacity(128), |buf, p| resolve_file(p, &ctx, buf))
             .collect()
     } else {
         let mut buf = String::with_capacity(128);
-        parsed
-            .iter()
-            .map(|p| resolve_file(p, inv, mappings, &py_roots, &py_local, &index, &mut buf))
-            .collect()
+        parsed.iter().map(|p| resolve_file(p, &ctx, &mut buf)).collect()
     };
 
     let edge_cap: usize = per_file.iter().map(|f| f.edges.len()).sum();
@@ -958,17 +1285,18 @@ pub fn stitch_route_includes_with_edges(
                 }
                 let Some(targets) = out_imports.get(&p.file) else { continue };
                 for mount in &p.router_mounts {
-                    let Some(j) = resolve_ts_mounted_router(inv, parsed, targets, &by_file, &mount.target) else {
+                    let Some(j) = resolve_non_py_mounted_router(inv, parsed, inv.get(p.file).language, targets, &out_imports, &by_file, &mount.target) else {
                         continue;
                     };
                     for route in &parsed[j].routes {
-                        if route.segments.starts_with(&mount.segments) {
+                        if !route.segments.is_empty() && route.segments.starts_with(&mount.segments) {
                             continue;
                         }
                         let mut segments = mount.segments.clone();
                         segments.extend(route.segments.iter().cloned());
                         let mut shape = mount.segments.clone();
-                        shape.extend(if route.shape.is_empty() { &route.segments } else { &route.shape }.iter().cloned());
+                        let child_shape = if route.shape.is_empty() { &route.segments } else { &route.shape };
+                        shape.extend(child_shape.iter().cloned());
                         let view = if route.view.contains(" /") {
                             let verb = route.view.split(' ').next().unwrap_or("GET");
                             format!("{verb} /{}", segments.join("/"))
@@ -1069,10 +1397,12 @@ fn collect_py_mounted_routes(
     }
 }
 
-fn resolve_ts_mounted_router(
+fn resolve_non_py_mounted_router(
     inv: &Inventory,
     parsed: &[FileParse],
+    from_lang: crate::types::Language,
     imported: &[FileId],
+    out_imports: &HashMap<FileId, Vec<FileId>>,
     by_file: &HashMap<FileId, usize>,
     target: &str,
 ) -> Option<usize> {
@@ -1081,15 +1411,30 @@ fn resolve_ts_mounted_router(
         .strip_suffix("router")
         .or_else(|| low.strip_suffix("routes"))
         .unwrap_or(&low);
-    let mut candidates = Vec::new();
+    let mut expanded: Vec<FileId> = imported.to_vec();
     for &to in imported {
+        if let Some(hop2) = out_imports.get(&to) {
+            for &to2 in hop2 {
+                if !expanded.contains(&to2) {
+                    expanded.push(to2);
+                }
+            }
+        }
+    }
+    let mut candidates = Vec::new();
+    for to in expanded {
         let Some(&j) = by_file.get(&to) else { continue };
-        if inv.get(to).language.is_python() || parsed[j].routes.is_empty() {
+        let to_lang = inv.get(to).language;
+        if to_lang.is_js_ts() != from_lang.is_js_ts()
+            || (!from_lang.is_js_ts() && to_lang != from_lang)
+            || parsed[j].routes.is_empty()
+        {
             continue;
         }
         let stem = inv.get(to).stem().to_ascii_lowercase();
+        let dir_leaf = inv.get(to).dir().rsplit('/').next().unwrap_or("").to_ascii_lowercase();
         let sym_match = parsed[j].symbols.iter().any(|s| s.name == target);
-        if sym_match || stem == low || (!trimmed.is_empty() && stem == trimmed) {
+        if sym_match || stem == low || dir_leaf == low || (!trimmed.is_empty() && (stem == trimmed || dir_leaf == trimmed)) {
             return Some(j);
         }
         candidates.push(j);
@@ -1101,7 +1446,7 @@ fn add_nextjs_file_routes(inv: &Inventory, parsed: &mut [FileParse]) {
     const NEXT_VERBS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
     for p in parsed.iter_mut() {
         let f = inv.get(p.file);
-        if f.language.is_python() || f.class != crate::types::FileClass::Source {
+        if !f.language.is_js_ts() || f.class != crate::types::FileClass::Source {
             continue;
         }
         let Some((segs, shape)) = nextjs_api_route_segments(&f.rel, p, NEXT_VERBS) else {

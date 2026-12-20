@@ -15,6 +15,8 @@ pub mod inventory;
 pub mod label;
 pub mod mcp;
 pub mod parse;
+mod parse_go;
+mod parse_rust;
 pub mod profile;
 pub mod query;
 pub mod rank;

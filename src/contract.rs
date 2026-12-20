@@ -26,7 +26,7 @@ fn cross_ecosystem_pairs(inv: &Inventory, mut files: Vec<FileId>, out: &mut Vec<
     files.dedup();
     for (a, &i) in files.iter().enumerate() {
         for &j in &files[a + 1..] {
-            if inv.get(i).language.is_python() != inv.get(j).language.is_python()
+            if inv.get(i).language.is_backend_only() != inv.get(j).language.is_backend_only()
                 && skip.is_none_or(|s| !s.contains(&(i, j)))
             {
                 out.push((i, j));
@@ -58,11 +58,11 @@ pub fn semantic_join(inv: &Inventory, parsed: &[FileParse]) -> Vec<(FileId, File
     let url_pairs: HashSet<(FileId, FileId)> = join(inv, parsed).into_iter().collect();
     let mut by_stem: HashMap<String, Vec<FileId>> = HashMap::new();
     for p in parsed {
-        let is_py = inv.get(p.file).language.is_python();
+        let is_backend = inv.get(p.file).language.is_backend_only();
         let stems: HashSet<String> = p
             .symbols
             .iter()
-            .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Class | SymbolKind::Method) && (is_py || s.exported))
+            .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Class | SymbolKind::Method) && (is_backend || s.exported))
             .map(|s| s.stem_key())
             .filter(|k| k.len() >= 3 && !common.contains(k.as_str()))
             .collect();
@@ -74,9 +74,9 @@ pub fn semantic_join(inv: &Inventory, parsed: &[FileParse]) -> Vec<(FileId, File
     for (_, mut files) in by_stem {
         files.sort_unstable();
         files.dedup();
-        let py = files.iter().filter(|&&f| inv.get(f).language.is_python()).count();
-        let ts = files.len() - py;
-        if py > 0 && ts > 0 && py <= 3 && ts <= 3 {
+        let backend = files.iter().filter(|&&f| inv.get(f).language.is_backend_only()).count();
+        let ts = files.len() - backend;
+        if backend > 0 && ts > 0 && backend <= 3 && ts <= 3 {
             cross_ecosystem_pairs(inv, files, &mut pairs, Some(&url_pairs));
         }
     }
@@ -116,26 +116,26 @@ pub fn route_join_with_imports(inv: &Inventory, parsed: &[FileParse], import_edg
         .map(|(s, _)| s)
         .collect();
 
-    let mut py_defs: HashMap<&str, Vec<FileId>> = HashMap::new();
+    let mut backend_defs: HashMap<&str, Vec<FileId>> = HashMap::new();
     let mut ts_defs: HashMap<&str, Vec<FileId>> = HashMap::new();
     for p in parsed {
-        let is_py = inv.get(p.file).language.is_python();
-        let map = if is_py { &mut py_defs } else { &mut ts_defs };
-        for s in p.symbols.iter().filter(|s| matches!(s.kind, SymbolKind::Class | SymbolKind::Function | SymbolKind::Const)) {
-            if is_py && s.kind == SymbolKind::Const {
+        let is_backend = inv.get(p.file).language.is_backend_only();
+        let map = if is_backend { &mut backend_defs } else { &mut ts_defs };
+        for s in p.symbols.iter().filter(|s| matches!(s.kind, SymbolKind::Class | SymbolKind::Function | SymbolKind::Method | SymbolKind::Const)) {
+            if is_backend && s.kind == SymbolKind::Const {
                 continue;
             }
             map.entry(s.name.as_str()).or_default().push(p.file);
         }
     }
-    py_defs.values_mut().for_each(|v| { v.sort_unstable(); v.dedup(); });
+    backend_defs.values_mut().for_each(|v| { v.sort_unstable(); v.dedup(); });
     ts_defs.values_mut().for_each(|v| { v.sort_unstable(); v.dedup(); });
 
     let ts: Vec<&FileParse> = parsed
         .iter()
         .filter(|p| {
             let f = inv.get(p.file);
-            !f.language.is_python() && f.class != FileClass::Test
+            f.language.is_js_ts() && f.class != FileClass::Test
         })
         .collect();
     let mut owner: HashMap<&str, Vec<FileId>> = HashMap::new();
@@ -212,11 +212,19 @@ pub fn route_join_with_imports(inv: &Inventory, parsed: &[FileParse], import_edg
         }
         let key: Vec<&str> = key_owned.iter().map(String::as_str).collect();
         let core_key = strip_api_version_prefix(&r.segments);
-        let view_file = if inv.get(route_file).language.is_python() {
-            match py_defs.get(r.view.as_str()).map(Vec::as_slice) {
+        let lang = inv.get(route_file).language;
+        let view_file = if lang.is_python() {
+            match backend_defs.get(r.view.as_str()).map(Vec::as_slice) {
                 Some([only]) => *only,
                 Some(many) if many.contains(&route_file) => route_file,
                 _ => continue,
+            }
+        } else if lang.is_backend_only() {
+            let leaf = r.view.rsplit(['.', ':']).next().unwrap_or(r.view.as_str());
+            match backend_defs.get(r.view.as_str()).or_else(|| backend_defs.get(leaf)).map(Vec::as_slice) {
+                Some([only]) => *only,
+                Some(many) if many.contains(&route_file) => route_file,
+                _ => route_file,
             }
         } else {
             match ts_defs.get(r.view.as_str()).map(Vec::as_slice) {
@@ -248,6 +256,12 @@ pub fn route_join_with_imports(inv: &Inventory, parsed: &[FileParse], import_edg
                     let fc_shape = if fc.shape.is_empty() { &fc.segments } else { &fc.shape };
                     let fc_shape_core = strip_api_version_prefix(fc_shape);
                     let fc_core = strip_api_version_prefix(&fc.segments);
+                    let base_path_matches = (key.iter().all(|k| fc.segments.iter().any(|s| s == k))
+                        || (!core_key.is_empty() && core_key == fc_core))
+                        && !shadowed_single(&key, &fc.segments, &all_keys);
+                    if !base_path_matches {
+                        continue;
+                    }
                     let shape_compatible = if !r.shape.is_empty() && !fc.shape.is_empty() {
                         r_shape_core == fc_shape_core
                             || (r.shape.iter().all(|s| s != "*")
@@ -256,18 +270,11 @@ pub fn route_join_with_imports(inv: &Inventory, parsed: &[FileParse], import_edg
                     } else {
                         true
                     };
-                    let path_matches = shape_compatible
-                        && (key.iter().all(|k| fc.segments.iter().any(|s| s == k))
-                            || (!core_key.is_empty() && core_key == fc_core))
-                        && !shadowed_single(&key, &fc.segments, &all_keys);
-                    if !path_matches {
-                        continue;
-                    }
                     let method_ok = match (&r.method, &fc.method) {
                         (Some(rm), Some(fm)) => rm == fm,
                         _ => true,
                     };
-                    if method_ok {
+                    if shape_compatible && method_ok {
                         direct_structured_hit = true;
                         if let Some(h) = fc.handler.as_deref() {
                             matched_handlers.push(h);

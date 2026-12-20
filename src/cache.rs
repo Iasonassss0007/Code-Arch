@@ -57,7 +57,9 @@ use std::path::Path;
 /// and `cache/symbols.json` stores `type_only_edges` for runtime cycle filtering.
 /// v16: `Route` and `FrontendCall` gain parameter `shape`, generated OpenAPI TS/JS
 /// client files stay `FileClass::Source`, and `called_names` records `Class.method`.
-pub const FORMAT: u32 = 16;
+/// v17: adds Go (`Language::Go`, `go_package`, `go_imports`, `go_selectors`) and
+/// Rust (`Language::Rust`, `mod`/`use`/`pub use` + Axum/Actix/Rocket routes).
+pub const FORMAT: u32 = 17;
 
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StoredFile {

@@ -14,6 +14,8 @@ pub enum Language {
     Python,
     Vue,
     Svelte,
+    Go,
+    Rust,
 }
 
 impl Language {
@@ -26,6 +28,8 @@ impl Language {
             "py" => Some(Language::Python),
             "vue" => Some(Language::Vue),
             "svelte" => Some(Language::Svelte),
+            "go" => Some(Language::Go),
+            "rs" => Some(Language::Rust),
             _ => None,
         }
     }
@@ -39,15 +43,33 @@ impl Language {
             Language::Python => "Python",
             Language::Vue => "Vue",
             Language::Svelte => "Svelte",
+            Language::Go => "Go",
+            Language::Rust => "Rust",
         }
     }
 
     /// Whether this language emits dotted/relative Python specifiers rather
-    /// than TS-style bare/aliased ones. Keeps the two resolver halves
-    /// disjoint: a dotted spec never reaches the package heuristic that ate
-    /// baseUrl imports in M3, and vice versa.
+    /// than TS-style bare/aliased ones.
     pub fn is_python(&self) -> bool {
         matches!(self, Language::Python)
+    }
+
+    pub fn is_go(&self) -> bool {
+        matches!(self, Language::Go)
+    }
+
+    pub fn is_rust(&self) -> bool {
+        matches!(self, Language::Rust)
+    }
+
+    pub fn is_js_ts(&self) -> bool {
+        matches!(self, Language::Ts | Language::Tsx | Language::Js | Language::Jsx | Language::Vue | Language::Svelte)
+    }
+
+    /// Backend-ecosystem languages that participate as server-side targets in
+    /// cross-language route/contract joins with JS/TS frontends.
+    pub fn is_backend_only(&self) -> bool {
+        matches!(self, Language::Python | Language::Go | Language::Rust)
     }
 }
 

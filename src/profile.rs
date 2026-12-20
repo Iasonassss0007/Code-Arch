@@ -19,6 +19,10 @@ const FRAMEWORKS: &[(&str, &str)] = &[
     ("vitest", "Vitest"), ("jest", "Jest"), ("@playwright/test", "Playwright"), ("zod", "Zod"),
     ("django", "Django"), ("fastapi", "FastAPI"), ("flask", "Flask"),
     ("sqlalchemy", "SQLAlchemy"), ("djangorestframework", "DRF"),
+    ("github.com/gin-gonic/gin", "Gin"), ("github.com/labstack/echo", "Echo"),
+    ("github.com/go-chi/chi", "Chi"), ("github.com/gofiber/fiber", "Fiber"),
+    ("axum", "Axum"), ("actix-web", "Actix-web"), ("rocket", "Rocket"),
+    ("tokio", "Tokio"), ("sqlx", "SQLx"), ("diesel", "Diesel"),
 ];
 const EXPORT_CONDITIONS: &[&str] = &["source", "import", "module", "default", "require", "node"];
 
@@ -38,6 +42,10 @@ pub struct PathMappings {
     pub workspace_packages: Vec<WorkspacePackage>,
     pub local_packages: BTreeSet<String>,
     pub root_imports: Vec<(String, Vec<String>)>,
+    /// `(module_path, repo_relative_dir)` from `go.mod` files (longest module path first).
+    pub go_modules: Vec<(String, String)>,
+    /// `(normalized_crate_name, repo_relative_src_dir)` from `Cargo.toml` files.
+    pub rust_crates: Vec<(String, String)>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -116,6 +124,8 @@ pub fn detect(inv: &Inventory) -> Profile {
     for app in nested_ts_apps(&inv.root, &inv.manifests, &p.package_dirs) {
         read_tsconfig(&inv.root, &app, &local_dirs, &mut p);
     }
+    read_go_modules(inv, &mut p);
+    read_rust_crates(inv, &mut p);
     p.frameworks = detect_frameworks(inv, &p.deps, None);
     p
 }
@@ -740,7 +750,209 @@ fn is_generic_entry(trimmed: &str) -> bool {
         "index.ts" | "index.js" | "main.ts" | "main.js" | "server.ts" | "server.js"
             | "app.ts" | "app.js" | "cli.ts" | "cli.js" | "middleware.ts" | "middleware.js"
             | "__main__.py" | "app.py" | "main.py" | "cli.py"
-    ) || trimmed.ends_with("/__main__.py") || trimmed.ends_with("/app.py") || trimmed.ends_with("/main.py")
+            | "main.go" | "main.rs" | "lib.rs"
+    ) || trimmed.ends_with("/__main__.py")
+        || trimmed.ends_with("/app.py")
+        || trimmed.ends_with("/main.py")
+        || trimmed.ends_with("/main.go")
+        || trimmed.ends_with("/main.rs")
+        || trimmed.ends_with("/lib.rs")
+}
+
+fn ancestor_dirs_for(inv: &Inventory, pred: fn(crate::types::Language) -> bool) -> Vec<String> {
+    let mut dirs: BTreeSet<String> = BTreeSet::new();
+    dirs.insert(String::new());
+    for f in &inv.files {
+        if !pred(f.language) {
+            continue;
+        }
+        let mut cur = f.dir();
+        loop {
+            dirs.insert(cur.to_string());
+            match cur.rsplit_once('/') {
+                Some((parent, _)) => cur = parent,
+                None => break,
+            }
+        }
+    }
+    dirs.into_iter().collect()
+}
+
+fn join_rel_dir(base: &str, rel: &str) -> Option<String> {
+    let mut parts: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
+    let norm = rel.replace('\\', "/");
+    for seg in norm.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => { parts.pop()?; }
+            s => parts.push(s),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn strip_go_major_suffix(mod_path: &str) -> &str {
+    if let Some((head, tail)) = mod_path.rsplit_once('/')
+        && let Some(num) = tail.strip_prefix('v')
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
+    {
+        return head;
+    }
+    mod_path
+}
+
+fn read_go_modules(inv: &Inventory, p: &mut Profile) {
+    let has_go = inv.files.iter().any(|f| f.language.is_go());
+    if !has_go && !inv.root.join("go.mod").is_file() {
+        return;
+    }
+    for dir in ancestor_dirs_for(inv, |l| l.is_go()) {
+        let path = if dir.is_empty() { inv.root.join("go.mod") } else { inv.root.join(&dir).join("go.mod") };
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let mut in_require = false;
+        let mut in_replace = false;
+        for raw in text.lines() {
+            let line = raw.split("//").next().unwrap_or(raw).trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line == ")" {
+                in_require = false;
+                in_replace = false;
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("module ") {
+                let m = rest.trim().trim_matches('"');
+                if !m.is_empty() {
+                    if p.project_name.is_none() && dir.is_empty() {
+                        p.project_name = m.rsplit('/').next().map(str::to_string);
+                    }
+                    p.mappings.go_modules.push((m.to_string(), dir.clone()));
+                }
+                continue;
+            }
+            if line.starts_with("require (") || line == "require(" {
+                in_require = true;
+                continue;
+            }
+            if line.starts_with("replace (") || line == "replace(" {
+                in_replace = true;
+                continue;
+            }
+            let req_line = if in_require { Some(line) } else { line.strip_prefix("require ").map(str::trim) };
+            if let Some(rl) = req_line
+                && let Some(dep) = rl.split_whitespace().next()
+            {
+                let dep = dep.trim_matches('"');
+                if !dep.is_empty() {
+                    p.deps.insert(dep.to_string());
+                    p.deps.insert(strip_go_major_suffix(dep).to_string());
+                }
+                continue;
+            }
+            let rep_line = if in_replace { Some(line) } else { line.strip_prefix("replace ").map(str::trim) };
+            if let Some(rl) = rep_line
+                && let Some((lhs, rhs)) = rl.split_once("=>")
+                && let Some(from_mod) = lhs.split_whitespace().next().map(|s| s.trim_matches('"'))
+                && let Some(target) = rhs.split_whitespace().next().map(|s| s.trim_matches('"'))
+                && (target.starts_with("./") || target.starts_with("../"))
+                && let Some(resolved_dir) = join_rel_dir(&dir, target)
+            {
+                p.mappings.go_modules.push((from_mod.to_string(), resolved_dir));
+            }
+        }
+    }
+    p.mappings.go_modules.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.cmp(b)));
+    p.mappings.go_modules.dedup();
+}
+
+fn parse_toml_string_val(raw: &str) -> Option<String> {
+    let s = raw.split('#').next().unwrap_or(raw).trim();
+    if s.len() >= 2 && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\''))) {
+        Some(s[1..s.len() - 1].to_string())
+    } else {
+        None
+    }
+}
+
+fn read_rust_crates(inv: &Inventory, p: &mut Profile) {
+    let has_rs = inv.files.iter().any(|f| f.language.is_rust());
+    if !has_rs && !inv.root.join("Cargo.toml").is_file() {
+        return;
+    }
+    for dir in ancestor_dirs_for(inv, |l| l.is_rust()) {
+        let path = if dir.is_empty() { inv.root.join("Cargo.toml") } else { inv.root.join(&dir).join("Cargo.toml") };
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let mut section = String::new();
+        let mut pkg_name: Option<String> = None;
+        let mut pkg_desc: Option<String> = None;
+        let mut lib_name: Option<String> = None;
+        let mut lib_path: Option<String> = None;
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line.trim_matches(|c| c == '[' || c == ']').trim().to_string();
+                if let Some(sub) = section
+                    .strip_prefix("dependencies.")
+                    .or_else(|| section.strip_prefix("dev-dependencies."))
+                    .or_else(|| section.strip_prefix("build-dependencies."))
+                    .or_else(|| section.strip_prefix("workspace.dependencies."))
+                {
+                    let dep = sub.split('.').next().unwrap_or(sub).trim_matches('"');
+                    if !dep.is_empty() {
+                        p.deps.insert(dep.to_string());
+                    }
+                }
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let key = k.trim().trim_matches('"');
+            match section.as_str() {
+                "package" => match key {
+                    "name" => pkg_name = parse_toml_string_val(v),
+                    "description" => pkg_desc = parse_toml_string_val(v),
+                    _ => {}
+                },
+                "lib" => match key {
+                    "name" => lib_name = parse_toml_string_val(v),
+                    "path" => lib_path = parse_toml_string_val(v),
+                    _ => {}
+                },
+                "dependencies" | "dev-dependencies" | "build-dependencies" | "workspace.dependencies"
+                    if !key.is_empty() =>
+                {
+                    p.deps.insert(key.to_string());
+                }
+                _ => {}
+            }
+        }
+        if let Some(raw_name) = lib_name.or_else(|| pkg_name.clone()) {
+            if dir.is_empty() {
+                if p.project_name.is_none() {
+                    p.project_name = pkg_name.clone().or_else(|| Some(raw_name.clone()));
+                }
+                if p.description.is_none() {
+                    p.description = pkg_desc;
+                }
+            }
+            let crate_ident = raw_name.replace('-', "_");
+            let src_dir = if let Some(lp) = lib_path {
+                let norm_lp = normalize_rel(&lp);
+                let lp_dir = norm_lp.rsplit_once('/').map_or("", |(d, _)| d);
+                rebase(&dir, lp_dir)
+            } else {
+                let candidate = rebase(&dir, "src");
+                if inv.root.join(&candidate).is_dir() { candidate } else { dir.clone() }
+            };
+            p.mappings.rust_crates.push((crate_ident, src_dir));
+        }
+    }
+    p.mappings.rust_crates.sort();
+    p.mappings.rust_crates.dedup();
 }
 
 fn normalize_rel(s: &str) -> String {

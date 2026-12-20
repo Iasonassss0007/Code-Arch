@@ -2,7 +2,7 @@
 
 Give your AI coding agent a real map of your codebase so it stops guessing with grep.
 
-`codearch` runs locally on TypeScript, JavaScript, Vue, Svelte, and Python repos. Over MCP, it auto-indexes on the first call, refreshes when files change, and keeps its cache outside your repo so `git status` stays clean.
+`codearch` runs locally on TypeScript, JavaScript, Vue, Svelte, Python, Go, and Rust repos. Over MCP, it auto-indexes on the first call, refreshes when files change, and keeps its cache outside your repo so `git status` stays clean.
 
 ## Setup
 
@@ -22,7 +22,7 @@ claude mcp add codearch -- npx -y @iasonas/codearch mcp
 
 - **Who imports this file or symbol?** — traces direct, transitive, and re-exported barrel imports (`importers`)
 - **What does this file depend on?** — lists first-party files it imports (`deps`)
-- **Which frontend files call this backend route?** — connects Django, Flask, FastAPI, Express, Hono, Fastify, Next.js, and NestJS routes to frontend callers (`route_callers`)
+- **Which frontend files call this backend route?** — connects Django, Flask, FastAPI, Express, Hono, Fastify, Next.js, NestJS, Go (`net/http`, Gin, Echo, Chi, Fiber), and Rust (Axum, Actix-web, Rocket) routes to frontend callers (`route_callers`)
 - **What breaks if I change this?** — finds affected files, routes, and tests from paths or `git diff` (`impact`)
 - **Are there circular imports?** — finds import cycles across the repo or for one file (`cycles`)
 - **Did I break any layer rules?** — checks import boundaries and cycle limits from `.codearch.toml` (`check`)

@@ -118,6 +118,15 @@ pub struct FileParse {
     /// Python uppercase path constants (e.g. `API_V1_STR: str = "/api/v1"`) for resolving router prefixes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub py_path_consts: Vec<(String, Vec<String>)>,
+    /// Go `package <name>` identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_package: Option<String>,
+    /// Go `(local_alias, import_path)` pairs for symbol-accurate package resolution.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub go_imports: Vec<(String, String)>,
+    /// Go `(pkg_alias, ExportedSymbol)` selector references used in this file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub go_selectors: Vec<(String, String)>,
     pub partial: bool,
 }
 
@@ -151,15 +160,20 @@ pub struct Parsers {
     ts: Parser,
     js: Parser,
     py: Parser,
+    go: Parser,
+    rust: Parser,
 }
 
 impl Parsers {
     pub fn new() -> Parsers {
-        let (mut ts, mut js, mut py) = (Parser::new(), Parser::new(), Parser::new());
+        let (mut ts, mut js, mut py, mut go, mut rust) =
+            (Parser::new(), Parser::new(), Parser::new(), Parser::new(), Parser::new());
         let _ = ts.set_language(&tree_sitter_typescript::LANGUAGE_TSX.into());
         let _ = js.set_language(&tree_sitter_javascript::LANGUAGE.into());
         let _ = py.set_language(&tree_sitter_python::LANGUAGE.into());
-        Parsers { ts, js, py }
+        let _ = go.set_language(&tree_sitter_go::LANGUAGE.into());
+        let _ = rust.set_language(&tree_sitter_rust::LANGUAGE.into());
+        Parsers { ts, js, py, go, rust }
     }
 
     fn for_language(&mut self, l: Language) -> &mut Parser {
@@ -167,6 +181,8 @@ impl Parsers {
             Language::Ts | Language::Tsx | Language::Vue | Language::Svelte => &mut self.ts,
             Language::Js | Language::Jsx => &mut self.js,
             Language::Python => &mut self.py,
+            Language::Go => &mut self.go,
+            Language::Rust => &mut self.rust,
         }
     }
 }
@@ -347,6 +363,14 @@ pub fn parse_one_treesitter(parsers: &mut Parsers, id: FileId, lang: Language, s
     };
     let root = tree.root_node();
     out.partial = root.has_error();
+    if lang.is_go() {
+        crate::parse_go::extract(root, src, &mut out);
+        return out;
+    }
+    if lang.is_rust() {
+        crate::parse_rust::extract(root, src, &mut out);
+        return out;
+    }
     let py_router_prefixes = if lang.is_python() && (src.contains("APIRouter") || src.contains("Blueprint")) {
         python_router_prefixes(root, src)
     } else {
@@ -1808,7 +1832,7 @@ fn python_router_prefixes(root: Node, src: &str) -> HashMap<String, Vec<String>>
     map
 }
 
-fn normalize_http_method(raw: &str) -> Option<String> {
+pub(crate) fn normalize_http_method(raw: &str) -> Option<String> {
     match raw.trim().to_ascii_uppercase().as_str() {
         "GET" => Some("GET".into()),
         "POST" => Some("POST".into()),

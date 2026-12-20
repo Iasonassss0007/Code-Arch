@@ -1341,3 +1341,202 @@ fn help_lists_non_empty_descriptions_for_every_subcommand() {
         );
     }
 }
+
+#[test]
+fn go_gin_chi_net_http_routes_imports_and_symbol_callers() {
+    let scratch = Scratch::new("go-fullstack");
+    write_file(
+        &scratch.path.join("go.mod"),
+        "module github.com/acme/shop\n\ngo 1.22\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n\tgithub.com/go-chi/chi/v5 v5.1.0\n)\n",
+    );
+    write_file(
+        &scratch.path.join("internal/auth/token.go"),
+        "package auth\n\nfunc VerifyToken(tok string) bool { return tok != \"\" }\n",
+    );
+    write_file(
+        &scratch.path.join("internal/auth/roles.go"),
+        "package auth\n\nfunc IsAdmin(role string) bool { return role == \"admin\" }\n",
+    );
+    write_file(
+        &scratch.path.join("internal/auth/token_test.go"),
+        "package auth\n\nimport \"testing\"\n\nfunc TestVerifyToken(t *testing.T) { _ = VerifyToken(\"ok\") }\n",
+    );
+    write_file(
+        &scratch.path.join("internal/handlers/items.go"),
+        "package handlers\n\nimport \"github.com/acme/shop/internal/auth\"\n\n\
+         func ListItems() { _ = auth.VerifyToken(\"x\") }\n\
+         func CreateItem() {}\n\
+         func UpdateItem() {}\n\
+         func DeleteItem() {}\n\
+         func ListOrders() {}\n\
+         func HealthCheck() {}\n",
+    );
+    write_file(
+        &scratch.path.join("cmd/server/main.go"),
+        "package main\n\nimport (\n\t\"net/http\"\n\t\"github.com/acme/shop/internal/handlers\"\n\t\"github.com/gin-gonic/gin\"\n\t\"github.com/go-chi/chi/v5\"\n)\n\n\
+         func main() {\n\
+           r := gin.Default()\n\
+           v1 := r.Group(\"/api/v1\")\n\
+           items := v1.Group(\"/items\")\n\
+           items.GET(\"/\", handlers.ListItems)\n\
+           items.POST(\"/\", handlers.CreateItem)\n\
+           items.PUT(\"/:id\", handlers.UpdateItem)\n\
+           items.DELETE(\"/:id\", handlers.DeleteItem)\n\
+           mux := http.NewServeMux()\n\
+           mux.HandleFunc(\"GET /api/v1/health\", handlers.HealthCheck)\n\
+           cr := chi.NewRouter()\n\
+           cr.Route(\"/api/v1/orders\", func(r chi.Router) {\n\
+             r.Get(\"/\", handlers.ListOrders)\n\
+           })\n\
+         }\n",
+    );
+    write_file(
+        &scratch.path.join("web/src/items.ts"),
+        "export const loadItems = () => fetch('/api/v1/items/');\n",
+    );
+    write_file(
+        &scratch.path.join("web/src/addItem.ts"),
+        "export const addItem = (body: any) => fetch('/api/v1/items/', { method: 'POST', body });\n",
+    );
+    write_file(
+        &scratch.path.join("web/src/editItem.ts"),
+        "export const editItem = (id: string) => fetch(`/api/v1/items/${id}`, { method: 'PUT' });\n",
+    );
+    write_file(
+        &scratch.path.join("web/src/orders.ts"),
+        "export const loadOrders = () => fetch('/api/v1/orders/');\n",
+    );
+    index(&scratch.path);
+
+    // Symbol-targeted Go package import: `handlers/items.go` uses `auth.VerifyToken` (token.go), NOT roles.go.
+    let tok_imp = query(&scratch.path, &["importers", "internal/auth/token.go", "--symbol", "VerifyToken", "--json"]);
+    assert_eq!(tok_imp.status.code(), Some(0), "go token importers: {}", stderr_text(&tok_imp));
+    let tok_val: serde_json::Value = serde_json::from_slice(&tok_imp.stdout).expect("go token json");
+    let tok_paths: Vec<&str> = tok_val["importers"].as_array().expect("arr").iter().filter_map(|i| i["path"].as_str()).collect();
+    assert!(tok_paths.contains(&"internal/handlers/items.go"), "missing handler importer: {tok_val}");
+
+    let roles_imp = query(&scratch.path, &["importers", "internal/auth/roles.go", "--json"]);
+    let roles_val: serde_json::Value = serde_json::from_slice(&roles_imp.stdout).expect("go roles json");
+    let roles_paths: Vec<&str> = roles_val["importers"].as_array().expect("arr").iter().filter_map(|i| i["path"].as_str()).collect();
+    assert!(!roles_paths.contains(&"internal/handlers/items.go"), "roles.go should not be falsely imported by items.go: {roles_val}");
+
+    // White-box Go test impact.
+    let imp = query(&scratch.path, &["impact", "internal/auth/token.go", "--tests-only"]);
+    assert_eq!(imp.status.code(), Some(0), "go impact: {}", stderr_text(&imp));
+    assert_eq!(imp.stdout, b"internal/auth/token_test.go\n");
+
+    // Cross-language Go -> TS route callers across Gin, Chi, and net/http (including zero-caller retention).
+    for (view, expected) in [
+        ("ListItems", vec!["web/src/items.ts"]),
+        ("CreateItem", vec!["web/src/addItem.ts"]),
+        ("UpdateItem", vec!["web/src/editItem.ts"]),
+        ("DeleteItem", vec![]),
+        ("ListOrders", vec!["web/src/orders.ts"]),
+        ("HealthCheck", vec![]),
+    ] {
+        let out = query(&scratch.path, &["callers", view, "--json"]);
+        assert_eq!(out.status.code(), Some(0), "go {view}: {}", stderr_text(&out));
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout).expect("go callers json");
+        assert_eq!(val["matches"].as_array().expect("matches").len(), 1, "go {view}: {val}");
+        assert_eq!(json_callers(&val), expected, "go {view} callers: {val}");
+    }
+
+    let by_path = query(&scratch.path, &["callers", "--path", "/api/v1/items/", "--json"]);
+    assert_eq!(by_path.status.code(), Some(0), "go by_path: {}", stderr_text(&by_path));
+    let by_path_val: serde_json::Value = serde_json::from_slice(&by_path.stdout).expect("go by_path json");
+    let views: Vec<&str> = by_path_val["matches"].as_array().expect("m").iter().filter_map(|m| m["view"].as_str()).collect();
+    assert_eq!(views, vec!["CreateItem", "ListItems"]);
+}
+
+#[test]
+fn rust_axum_actix_routes_and_pub_use_barrel_importers() {
+    let scratch = Scratch::new("rust-fullstack");
+    write_file(
+        &scratch.path.join("Cargo.toml"),
+        "[package]\nname = \"shop-api\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\naxum = \"0.8\"\nactix-web = \"4\"\n",
+    );
+    write_file(
+        &scratch.path.join("src/models/item.rs"),
+        "pub struct Item { pub id: u64 }\n",
+    );
+    write_file(
+        &scratch.path.join("src/models/mod.rs"),
+        "mod item;\npub use item::Item;\n",
+    );
+    write_file(
+        &scratch.path.join("src/routes/items.rs"),
+        "use axum::{Router, routing::{get, put}};\nuse crate::models::Item;\n\n\
+         pub async fn read_items() -> Vec<Item> { Vec::new() }\n\
+         pub async fn create_item() {}\n\
+         pub async fn update_item() {}\n\
+         pub async fn delete_item() {}\n\n\
+         #[get(\"/api/v1/status\")]\n\
+         pub async fn status() {}\n\n\
+         pub fn router() -> Router {\n\
+           Router::new()\n\
+             .route(\"/\", get(read_items).post(create_item))\n\
+             .route(\"/{id}\", put(update_item).delete(delete_item))\n\
+         }\n",
+    );
+    write_file(
+        &scratch.path.join("src/routes/mod.rs"),
+        "pub mod items;\n",
+    );
+    write_file(
+        &scratch.path.join("src/lib.rs"),
+        "pub mod models;\npub mod routes;\n\n\
+         pub fn app() -> axum::Router {\n\
+           axum::Router::new().nest(\"/api/v1/items\", routes::items::router())\n\
+         }\n",
+    );
+    write_file(
+        &scratch.path.join("tests/api_test.rs"),
+        "use shop_api::models::Item;\n\n#[test]\nfn builds() { let _ = Item { id: 1 }; }\n",
+    );
+    write_file(
+        &scratch.path.join("web/items.ts"),
+        "export const list = () => fetch('/api/v1/items/');\n",
+    );
+    write_file(
+        &scratch.path.join("web/create.ts"),
+        "export const create = () => fetch('/api/v1/items/', { method: 'POST' });\n",
+    );
+    write_file(
+        &scratch.path.join("web/update.ts"),
+        "export const update = (id: string) => fetch(`/api/v1/items/${id}`, { method: 'PUT' });\n",
+    );
+    write_file(
+        &scratch.path.join("web/status.ts"),
+        "export const checkStatus = () => fetch('/api/v1/status');\n",
+    );
+    index(&scratch.path);
+
+    // Rust `pub use` barrel tracing: `src/models/item.rs::Item` -> `src/models/mod.rs` -> `src/routes/items.rs` & `tests/api_test.rs`.
+    let sym = query(&scratch.path, &["importers", "src/models/item.rs", "--symbol", "Item", "--json"]);
+    assert_eq!(sym.status.code(), Some(0), "rust sym importers: {}", stderr_text(&sym));
+    let sym_val: serde_json::Value = serde_json::from_slice(&sym.stdout).expect("rust sym json");
+    let sym_paths: Vec<&str> = sym_val["importers"].as_array().expect("arr").iter().filter_map(|i| i["path"].as_str()).collect();
+    assert!(sym_paths.contains(&"src/models/mod.rs"), "missing barrel: {sym_val}");
+    assert!(sym_paths.contains(&"src/routes/items.rs"), "missing route consumer: {sym_val}");
+    assert!(sym_paths.contains(&"tests/api_test.rs"), "missing integration test: {sym_val}");
+
+    // Impact reaches integration test through crate-name import (`shop_api::models::Item`).
+    let imp = query(&scratch.path, &["impact", "src/models/item.rs", "--tests-only"]);
+    assert_eq!(imp.status.code(), Some(0), "rust impact: {}", stderr_text(&imp));
+    assert_eq!(imp.stdout, b"tests/api_test.rs\n");
+
+    // Cross-language Rust (Axum nested + Actix attribute) -> TS callers.
+    for (view, expected) in [
+        ("read_items", vec!["web/items.ts"]),
+        ("create_item", vec!["web/create.ts"]),
+        ("update_item", vec!["web/update.ts"]),
+        ("delete_item", vec![]),
+        ("status", vec!["web/status.ts"]),
+    ] {
+        let out = query(&scratch.path, &["callers", view, "--json"]);
+        assert_eq!(out.status.code(), Some(0), "rust {view}: {}", stderr_text(&out));
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout).expect("rust callers json");
+        assert_eq!(val["matches"].as_array().expect("matches").len(), 1, "rust {view}: {val}");
+        assert_eq!(json_callers(&val), expected, "rust {view} callers: {val}");
+    }
+}
