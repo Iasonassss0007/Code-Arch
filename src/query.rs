@@ -91,9 +91,12 @@ pub fn parse_routes(markdown: &str) -> RouteMap {
     let mut out: RouteMap = BTreeMap::new();
     let mut view: Option<String> = None;
     for line in markdown.lines() {
-        // Compact single-line format: `view @ file [r1, r2] ← c1, c2`
-        if let Some((left, callers_raw)) = line.split_once(ARROW)
-            && let Some((head, routes_bracket)) = left.rsplit_once(" [")
+        // Compact single-line format: `view @ file [r1, r2] ← c1, c2` or zero-caller `view @ file [r1, r2]`
+        let (left, callers_raw) = match line.split_once(ARROW) {
+            Some((l, c)) => (l, Some(c)),
+            None => (line, None),
+        };
+        if let Some((head, routes_bracket)) = left.rsplit_once(" [")
             && let Some(routes_raw) = routes_bracket.strip_suffix(']')
             && let Some((name, file)) = head.split_once(" @ ")
         {
@@ -103,10 +106,8 @@ pub fn parse_routes(markdown: &str) -> RouteMap {
                 .map(str::to_string)
                 .collect();
             let callers = callers_raw
-                .split(", ")
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect();
+                .map(|raw| raw.split(", ").filter(|s| !s.is_empty()).map(str::to_string).collect())
+                .unwrap_or_default();
             out.entry(name.to_string()).or_default().push(RouteEntry {
                 file: file.to_string(),
                 routes,
@@ -518,6 +519,31 @@ pub fn callers_for_path(index: &RouteMap, path: &str) -> Vec<(String, RouteEntry
     let exact = find_matching(&want);
     if !exact.is_empty() {
         return exact;
+    }
+    let shape = crate::parse::route_shape(&want);
+    if !shape.is_empty() {
+        let by_shape = find_matching(&shape.join("/"));
+        if !by_shape.is_empty() {
+            return by_shape;
+        }
+        let shape_core = strip_api_prefix_segs(&shape);
+        if !shape_core.is_empty() {
+            let mut hits = Vec::new();
+            for (view, entries) in index {
+                for entry in entries {
+                    let matched = entry.routes.iter().any(|r| {
+                        let r_shape = crate::parse::route_shape(r);
+                        strip_api_prefix_segs(&r_shape) == shape_core
+                    });
+                    if matched {
+                        hits.push((view.clone(), entry.clone()));
+                    }
+                }
+            }
+            if !hits.is_empty() {
+                return hits;
+            }
+        }
     }
     let segs = crate::parse::route_segments(&want);
     if segs.is_empty() {

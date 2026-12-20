@@ -1210,11 +1210,83 @@ fn fastapi_openapi_sdk_methods_querykey_and_runtime_prefix() {
     let del_val: serde_json::Value = serde_json::from_slice(&del.stdout).expect("delete_item json");
     assert_eq!(json_callers(&del_val), vec!["frontend/src/components/Items/DeleteItem.tsx"]);
 
-    // Full runtime-prefixed path lookup must succeed.
+    // Full runtime-prefixed path lookup must return ONLY the collection routes (GET + POST on `/api/v1/items/`).
     let by_path = query(&scratch.path, &["callers", "--path", "/api/v1/items/", "--json"]);
     assert_eq!(by_path.status.code(), Some(0), "by_path: {}", stderr_text(&by_path));
     let by_path_val: serde_json::Value = serde_json::from_slice(&by_path.stdout).expect("by_path json");
-    assert_eq!(by_path_val["matches"].as_array().expect("matches").len(), 4);
+    let path_views: Vec<&str> = by_path_val["matches"]
+        .as_array()
+        .expect("matches")
+        .iter()
+        .filter_map(|m| m["view"].as_str())
+        .collect();
+    assert_eq!(path_views, vec!["create_item", "read_items"]);
+}
+
+#[test]
+fn fastapi_template_real_fixture_routes_and_callers() {
+    let scratch = copy_fixture("fastapi_template");
+
+    // Cold start with `--refresh` (no `.codearch/` yet) on the real FastAPI full-stack template files.
+    let read = query(&scratch.path, &["callers", "read_items", "--refresh", "--json"]);
+    assert_eq!(read.status.code(), Some(0), "read_items: {}", stderr_text(&read));
+    let read_val: serde_json::Value = serde_json::from_slice(&read.stdout).expect("read_items json");
+    assert_eq!(json_callers(&read_val), vec!["frontend/src/routes/_layout/items.tsx"]);
+
+    // Full routes snapshot covering items, users, login, and zero-caller routes.
+    assert_snapshot(&scratch.path, "fastapi_template", "routes.md");
+
+    for (view, expected) in [
+        ("create_item", vec!["frontend/src/components/Items/AddItem.tsx"]),
+        ("update_item", vec!["frontend/src/components/Items/EditItem.tsx"]),
+        ("delete_item", vec!["frontend/src/components/Items/DeleteItem.tsx"]),
+        ("read_item", vec![]),
+        ("create_user", vec!["frontend/src/components/Admin/AddUser.tsx"]),
+        ("update_user", vec!["frontend/src/components/Admin/EditUser.tsx"]),
+        ("read_user_me", vec!["frontend/src/hooks/useAuth.ts"]),
+        ("register_user", vec!["frontend/src/hooks/useAuth.ts"]),
+        ("login_access_token", vec!["frontend/src/hooks/useAuth.ts"]),
+        ("read_users", vec![]),
+        ("read_user_by_id", vec![]),
+    ] {
+        let out = query(&scratch.path, &["callers", view, "--json"]);
+        assert_eq!(out.status.code(), Some(0), "{view}: {}", stderr_text(&out));
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout).expect("view json");
+        assert_eq!(val["matches"].as_array().expect("matches").len(), 1, "{view}: {val}");
+        assert_eq!(json_callers(&val), expected, "{view} callers: {val}");
+    }
+
+    let by_path = query(&scratch.path, &["callers", "--path", "/api/v1/items/", "--json"]);
+    assert_eq!(by_path.status.code(), Some(0), "by_path: {}", stderr_text(&by_path));
+    let by_path_val: serde_json::Value = serde_json::from_slice(&by_path.stdout).expect("by_path json");
+    let by_path_pairs: Vec<(&str, Vec<&str>)> = by_path_val["matches"]
+        .as_array()
+        .expect("matches")
+        .iter()
+        .map(|m| {
+            let v = m["view"].as_str().expect("view");
+            let cs = m["callers"].as_array().expect("callers").iter().filter_map(|c| c.as_str()).collect();
+            (v, cs)
+        })
+        .collect();
+    assert_eq!(
+        by_path_pairs,
+        vec![
+            ("create_item", vec!["frontend/src/components/Items/AddItem.tsx"]),
+            ("read_items", vec!["frontend/src/routes/_layout/items.tsx"]),
+        ]
+    );
+
+    // Nonexistent views still report a miss.
+    let missing = query(&scratch.path, &["callers", "does_not_exist_view", "--json"]);
+    assert_eq!(missing.status.code(), Some(0));
+    let missing_val: serde_json::Value = serde_json::from_slice(&missing.stdout).expect("missing json");
+    assert!(
+        missing_val["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("no route in the index names this view 'does_not_exist_view'")),
+        "missing view message: {missing_val}"
+    );
 }
 
 #[test]

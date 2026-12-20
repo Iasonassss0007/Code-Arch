@@ -208,6 +208,7 @@ proptest! {
                     segments: vec![format!("leaf{i}")],
                     view: format!("View{i}"),
                     method: None,
+                    shape: vec![format!("leaf{i}")],
                 }],
                 ..Default::default()
             })
@@ -640,6 +641,7 @@ proptest! {
                     segments: vec!["api".into(), "items".into()],
                     view: "ItemView".into(),
                     method: None,
+                    shape: vec!["api".into(), "items".into()],
                 }],
                 ..Default::default()
             },
@@ -682,7 +684,6 @@ proptest! {
         for l in &links {
             prop_assert!(inv.get(l.view_file).language.is_python());
             prop_assert!(!l.routes.is_empty());
-            prop_assert!(!l.callers.is_empty());
             for &c in &l.callers {
                 let f = inv.get(c);
                 prop_assert!(!f.language.is_python());
@@ -696,13 +697,18 @@ proptest! {
             }
         }
 
-        // If at least one non-test TS file sends HTTP, ItemView must be linked even when
-        // defined twice in the same Python file.
+        // Backend routes are always retained even with 0 callers, including when defined
+        // twice in the same Python file; callers appear iff a non-test TS file sends HTTP.
+        prop_assert_eq!(links.len(), 1, "expected ItemView link even with 0 callers or same-file dup");
+        prop_assert_eq!(links[0].view_file, 1);
         let any_direct_http = (0..tc).any(|i| http_flags[i] && classes[i] != FileClass::Test);
         if any_direct_http {
-            prop_assert_eq!(links.len(), 1, "expected ItemView link even with same-file dup");
-            prop_assert_eq!(links[0].view_file, 1);
+            prop_assert!(!links[0].callers.is_empty());
+        } else {
+            prop_assert!(links[0].callers.is_empty());
         }
+        let parsed_md = query::parse_routes(&contract::routes_markdown(&inv, &links));
+        prop_assert_eq!(parsed_md.get("ItemView").map(Vec::len), Some(1));
     }
 
     /// `query::importers` BFS invariants on arbitrary cyclic reverse-import graphs:

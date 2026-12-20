@@ -105,7 +105,16 @@ pub fn route_join_with_imports(inv: &Inventory, parsed: &[FileParse], import_edg
     for (_, r) in routes.iter().filter(|(_, r)| r.segments.len() > 1) {
         *first.entry(r.segments[0].as_str()).or_default() += 1;
     }
-    let mount: HashSet<&str> = first.into_iter().filter(|&(_, n)| n > 1 && n * 2 > nested).map(|(s, _)| s).collect();
+    let single_seg_roots: HashSet<&str> = routes
+        .iter()
+        .filter(|(_, r)| r.segments.len() == 1)
+        .map(|(_, r)| r.segments[0].as_str())
+        .collect();
+    let mount: HashSet<&str> = first
+        .into_iter()
+        .filter(|&(s, n)| n > 1 && n * 2 > nested && (is_api_version_seg(s) || !single_seg_roots.contains(s)))
+        .map(|(s, _)| s)
+        .collect();
 
     let mut py_defs: HashMap<&str, Vec<FileId>> = HashMap::new();
     let mut ts_defs: HashMap<&str, Vec<FileId>> = HashMap::new();
@@ -216,11 +225,15 @@ pub fn route_join_with_imports(inv: &Inventory, parsed: &[FileParse], import_edg
                 _ => route_file,
             }
         };
+        let has_param_shape = !r.shape.is_empty() && r.shape.iter().any(|s| s == "*");
         let route_label = if r.segments.len() > key_owned.len() && is_api_version_prefix(&r.segments) {
-            r.segments.join("/")
+            if has_param_shape { r.shape.join("/") } else { r.segments.join("/") }
+        } else if has_param_shape {
+            strip_mount(&r.shape).join("/")
         } else {
             key.join("/")
         };
+        let r_shape_core = strip_api_version_prefix(if r.shape.is_empty() { &r.segments } else { &r.shape });
         let entry = links.entry((r.view.clone(), view_file)).or_default();
         entry.0.push(route_label);
         for caller in &callers {
@@ -232,9 +245,20 @@ pub fn route_join_with_imports(inv: &Inventory, parsed: &[FileParse], import_edg
                 let mut direct_structured_hit = false;
                 let mut saw_path_with_other_method = false;
                 for fc in caller.calls {
+                    let fc_shape = if fc.shape.is_empty() { &fc.segments } else { &fc.shape };
+                    let fc_shape_core = strip_api_version_prefix(fc_shape);
                     let fc_core = strip_api_version_prefix(&fc.segments);
-                    let path_matches = (key.iter().all(|k| fc.segments.iter().any(|s| s == k))
-                        || (!core_key.is_empty() && core_key == fc_core))
+                    let shape_compatible = if !r.shape.is_empty() && !fc.shape.is_empty() {
+                        r_shape_core == fc_shape_core
+                            || (r.shape.iter().all(|s| s != "*")
+                                && fc.shape.iter().all(|s| s != "*")
+                                && key.iter().all(|k| fc.segments.iter().any(|s| s == k)))
+                    } else {
+                        true
+                    };
+                    let path_matches = shape_compatible
+                        && (key.iter().all(|k| fc.segments.iter().any(|s| s == k))
+                            || (!core_key.is_empty() && core_key == fc_core))
                         && !shadowed_single(&key, &fc.segments, &all_keys);
                     if !path_matches {
                         continue;
@@ -261,14 +285,12 @@ pub fn route_join_with_imports(inv: &Inventory, parsed: &[FileParse], import_edg
                             &non_test_ts,
                             &parsed_by_file,
                         );
-                        if !sdk_consumers.is_empty() {
-                            for c in sdk_consumers {
-                                if c != route_file && c != view_file {
-                                    entry.1.push(c);
-                                }
+                        for c in sdk_consumers {
+                            if c != route_file && c != view_file {
+                                entry.1.push(c);
                             }
-                            continue;
                         }
+                        continue;
                     }
                     entry.1.push(caller.file);
                     continue;
@@ -287,7 +309,6 @@ pub fn route_join_with_imports(inv: &Inventory, parsed: &[FileParse], import_edg
 
     let mut out: Vec<RouteLink> = links
         .into_iter()
-        .filter(|(_, (_, callers))| !callers.is_empty())
         .map(|((view, view_file), (mut routes, mut callers))| {
             routes.sort();
             routes.dedup();
@@ -360,18 +381,46 @@ fn find_sdk_consumers(
     non_test_ts: &HashSet<FileId>,
     parsed_by_file: &HashMap<FileId, &FileParse>,
 ) -> Vec<FileId> {
-    let mut candidates: Vec<FileId> = Vec::new();
+    let mut candidates: Vec<(FileId, Vec<String>)> = Vec::new();
     let mut seen: HashSet<FileId> = HashSet::new();
     seen.insert(sdk_file);
+    let aliased_handlers = |barrel: &FileParse| -> Vec<String> {
+        let mut names = Vec::new();
+        for &h in handlers {
+            if let Some((cls, method)) = h.split_once('.') {
+                for b in &barrel.bindings {
+                    if b.imported == cls
+                        && let Some(exp) = b.exported.as_deref()
+                        && exp != "*"
+                        && exp != cls
+                    {
+                        names.push(format!("{exp}.{method}"));
+                    }
+                }
+            } else {
+                for b in &barrel.bindings {
+                    if b.imported == h
+                        && let Some(exp) = b.exported.as_deref()
+                        && exp != "*"
+                        && exp != h
+                    {
+                        names.push(exp.to_string());
+                    }
+                }
+            }
+        }
+        names
+    };
     // Direct importers of the SDK file + 1-hop barrel importers (e.g. `src/client/index.ts` -> `items.tsx`).
     if let Some(direct) = rev_imports.get(&sdk_file) {
         for &imp in direct {
             if seen.insert(imp) && non_test_ts.contains(&imp) {
-                candidates.push(imp);
+                candidates.push((imp, Vec::new()));
+                let extra = parsed_by_file.get(&imp).map(|p| aliased_handlers(p)).unwrap_or_default();
                 if let Some(hop2) = rev_imports.get(&imp) {
                     for &imp2 in hop2 {
                         if seen.insert(imp2) && non_test_ts.contains(&imp2) {
-                            candidates.push(imp2);
+                            candidates.push((imp2, extra.clone()));
                         }
                     }
                 }
@@ -379,9 +428,10 @@ fn find_sdk_consumers(
         }
     }
     let mut matched = Vec::new();
-    for c in candidates {
+    for (c, extra) in candidates {
         if let Some(p) = parsed_by_file.get(&c)
-            && handlers.iter().any(|h| p.called_names.binary_search_by(|n| n.as_str().cmp(h)).is_ok())
+            && (handlers.iter().any(|h| p.called_names.binary_search_by(|n| n.as_str().cmp(h)).is_ok())
+                || extra.iter().any(|h| p.called_names.binary_search(h).is_ok()))
         {
             matched.push(c);
         }
@@ -409,14 +459,23 @@ fn shadowed(key: &[&str], seqs: &[Vec<&str>], all_keys: &HashSet<Vec<String>>) -
 pub fn routes_markdown(inv: &Inventory, links: &[RouteLink]) -> String {
     let mut s = String::from("# Routes\n");
     for l in links {
-        let callers: Vec<&str> = l.callers.iter().map(|c| inv.get(*c).rel.as_str()).collect();
-        s.push_str(&format!(
-            "{} @ {} [{}] ← {}\n",
-            l.view,
-            inv.get(l.view_file).rel,
-            l.routes.join(", "),
-            callers.join(", ")
-        ));
+        if l.callers.is_empty() {
+            s.push_str(&format!(
+                "{} @ {} [{}]\n",
+                l.view,
+                inv.get(l.view_file).rel,
+                l.routes.join(", "),
+            ));
+        } else {
+            let callers: Vec<&str> = l.callers.iter().map(|c| inv.get(*c).rel.as_str()).collect();
+            s.push_str(&format!(
+                "{} @ {} [{}] ← {}\n",
+                l.view,
+                inv.get(l.view_file).rel,
+                l.routes.join(", "),
+                callers.join(", ")
+            ));
+        }
     }
     s
 }

@@ -199,6 +199,7 @@ fn resolve_file<'a>(
                 }
             } else if let Some(to) = resolve_dotted(spec, py_roots, index, buf)
                 .or_else(|| resolve_py_sibling(spec, from_dir, index, buf))
+                .or_else(|| resolve_py_ancestor(spec, from_dir, index, buf))
             {
                 fr.attempts += 1;
                 fr.hits += 1;
@@ -713,6 +714,26 @@ fn resolve_py_sibling(spec: &str, from_dir: &str, index: &FileIndex<'_>, buf: &m
     lookup_buf(index, buf)
 }
 
+fn resolve_py_ancestor(spec: &str, from_dir: &str, index: &FileIndex<'_>, buf: &mut String) -> Option<FileId> {
+    if spec.starts_with('.') || !spec.contains('.') || from_dir.is_empty() {
+        return None;
+    }
+    let mut dir = from_dir;
+    while let Some((parent, _)) = dir.rsplit_once('/') {
+        dir = parent;
+        buf.clear();
+        if !dir.is_empty() {
+            buf.push_str(dir);
+            buf.push('/');
+        }
+        push_dotted(buf, spec);
+        if let Some(id) = lookup_buf(index, buf) {
+            return Some(id);
+        }
+    }
+    None
+}
+
 fn top_python_packages(inv: &Inventory) -> Vec<&str> {
     let inits: FastSet<&str> = inv.files.iter().filter_map(|f| f.rel.strip_suffix("/__init__.py")).collect();
     let mut tops: Vec<&str> = inits
@@ -882,16 +903,14 @@ pub fn stitch_route_includes_with_edges(
         for mount in &parsed[i].router_mounts {
             let prefix = if !mount.segments.is_empty() {
                 mount.segments.clone()
-            } else if let Some(cname) = &mount.prefix_const
-                && let Some(resolved) = py_consts.get(cname.as_str())
-            {
+            } else if let Some(cname) = &mount.prefix_const {
+                let Some(resolved) = py_consts.get(cname.as_str()) else {
+                    continue;
+                };
                 resolved.clone()
             } else {
-                continue;
+                Vec::new()
             };
-            if prefix.is_empty() {
-                continue;
-            }
             let Some(j) = resolve_mounted_router(&parsed[i], &mount.target, from_dir, &roots, &index, &mut buf)
                 .and_then(|tf| by_file.get(&tf).copied())
                 .filter(|&j| inv.get(parsed[j].file).language.is_python())
@@ -948,13 +967,15 @@ pub fn stitch_route_includes_with_edges(
                         }
                         let mut segments = mount.segments.clone();
                         segments.extend(route.segments.iter().cloned());
+                        let mut shape = mount.segments.clone();
+                        shape.extend(if route.shape.is_empty() { &route.segments } else { &route.shape }.iter().cloned());
                         let view = if route.view.contains(" /") {
                             let verb = route.view.split(' ').next().unwrap_or("GET");
                             format!("{verb} /{}", segments.join("/"))
                         } else {
                             route.view.clone()
                         };
-                        round_adds.push((j, Route { segments, view, method: route.method.clone() }));
+                        round_adds.push((j, Route { segments, view, method: route.method.clone(), shape }));
                     }
                 }
             }
@@ -1029,7 +1050,7 @@ fn collect_py_mounted_routes(
         }
         let mut next_prefix = prefix.to_vec();
         next_prefix.extend(seg.iter().cloned());
-        if !ctx.base_routes[*child].is_empty() {
+        if !next_prefix.is_empty() && !ctx.base_routes[*child].is_empty() {
             state.mounted_children.insert(*child);
             for route in &ctx.base_routes[*child] {
                 if route.segments.starts_with(&next_prefix) {
@@ -1037,7 +1058,9 @@ fn collect_py_mounted_routes(
                 }
                 let mut segments = next_prefix.clone();
                 segments.extend(route.segments.iter().cloned());
-                state.out.push((*child, Route { segments, view: route.view.clone(), method: route.method.clone() }));
+                let mut shape = next_prefix.clone();
+                shape.extend(if route.shape.is_empty() { &route.segments } else { &route.shape }.iter().cloned());
+                state.out.push((*child, Route { segments, view: route.view.clone(), method: route.method.clone(), shape }));
             }
         }
         state.visited.push(*child);
@@ -1081,7 +1104,7 @@ fn add_nextjs_file_routes(inv: &Inventory, parsed: &mut [FileParse]) {
         if f.language.is_python() || f.class != crate::types::FileClass::Source {
             continue;
         }
-        let Some(segs) = nextjs_api_route_segments(&f.rel, p, NEXT_VERBS) else {
+        let Some((segs, shape)) = nextjs_api_route_segments(&f.rel, p, NEXT_VERBS) else {
             continue;
         };
         let exported_verbs: Vec<String> = p
@@ -1099,6 +1122,7 @@ fn add_nextjs_file_routes(inv: &Inventory, parsed: &mut [FileParse]) {
             view: segs.join("/"),
             segments: segs,
             method,
+            shape,
         };
         if !p.routes.contains(&route) {
             p.routes.push(route);
@@ -1106,7 +1130,7 @@ fn add_nextjs_file_routes(inv: &Inventory, parsed: &mut [FileParse]) {
     }
 }
 
-fn nextjs_api_route_segments(rel: &str, p: &FileParse, verbs: &[&str]) -> Option<Vec<String>> {
+fn nextjs_api_route_segments(rel: &str, p: &FileParse, verbs: &[&str]) -> Option<(Vec<String>, Vec<String>)> {
     let norm = rel.replace('\\', "/");
     // App Router: `app/api/.../route.{ts,tsx,js,jsx}` or `.../app/api/.../route.{ts,tsx,js,jsx}`
     let app_tail = norm
@@ -1117,13 +1141,18 @@ fn nextjs_api_route_segments(rel: &str, p: &FileParse, verbs: &[&str]) -> Option
         && matches!(file, "route.ts" | "route.tsx" | "route.js" | "route.jsx")
         && p.symbols.iter().any(|s| s.exported && verbs.contains(&s.name.as_str()))
     {
-        let segs: Vec<String> = dir
-            .split('/')
-            .filter(|s| !s.is_empty() && !(s.starts_with('(') && s.ends_with(')')) && !(s.starts_with('[') && s.ends_with(']')))
-            .map(str::to_string)
-            .collect();
+        let mut segs = Vec::new();
+        let mut shape = Vec::new();
+        for s in dir.split('/').filter(|s| !s.is_empty() && !(s.starts_with('(') && s.ends_with(')'))) {
+            if s.starts_with('[') && s.ends_with(']') {
+                shape.push("*".to_string());
+            } else {
+                segs.push(s.to_string());
+                shape.push(s.to_string());
+            }
+        }
         if !segs.is_empty() {
-            return Some(segs);
+            return Some((segs, shape));
         }
     }
     // Pages API: `pages/api/**/*.{ts,tsx,js,jsx}` or `.../pages/api/...`
@@ -1134,14 +1163,17 @@ fn nextjs_api_route_segments(rel: &str, p: &FileParse, verbs: &[&str]) -> Option
         let without_ext = tail.rsplit_once('.').map_or(tail, |(b, _)| b);
         let without_index = without_ext.strip_suffix("/index").unwrap_or(without_ext);
         let mut segs = vec!["api".to_string()];
-        segs.extend(
-            without_index
-                .split('/')
-                .filter(|s| !s.is_empty() && *s != "index" && !(s.starts_with('[') && s.ends_with(']')))
-                .map(str::to_string),
-        );
+        let mut shape = vec!["api".to_string()];
+        for s in without_index.split('/').filter(|s| !s.is_empty() && *s != "index") {
+            if s.starts_with('[') && s.ends_with(']') {
+                shape.push("*".to_string());
+            } else {
+                segs.push(s.to_string());
+                shape.push(s.to_string());
+            }
+        }
         if segs.len() >= 2 {
-            return Some(segs);
+            return Some((segs, shape));
         }
     }
     None
@@ -1185,8 +1217,10 @@ fn collect_included_routes(
         for route in &ctx.base_routes[j] {
             let mut segments = next_prefix.clone();
             segments.extend(route.segments.iter().cloned());
+            let mut shape = next_prefix.clone();
+            shape.extend(if route.shape.is_empty() { &route.segments } else { &route.shape }.iter().cloned());
             if state.existing.insert((segments.clone(), route.view.clone())) {
-                state.out.push(Route { segments, view: route.view.clone(), method: route.method.clone() });
+                state.out.push(Route { segments, view: route.view.clone(), method: route.method.clone(), shape });
             }
         }
         state.visited.push(j);
@@ -1200,7 +1234,9 @@ fn resolve_mounted_router(from: &FileParse, target: &str, from_dir: &str, roots:
         if spec.starts_with('.') {
             resolve_py_relative(spec, from_dir, index, buf)
         } else {
-            resolve_dotted(spec, roots, index, buf).or_else(|| resolve_py_sibling(spec, from_dir, index, buf))
+            resolve_dotted(spec, roots, index, buf)
+                .or_else(|| resolve_py_sibling(spec, from_dir, index, buf))
+                .or_else(|| resolve_py_ancestor(spec, from_dir, index, buf))
         }
     };
     let suffix = format!(".{target}");
@@ -1409,6 +1445,6 @@ mod tests {
             parsed_py(1, "class TagView:\n    pass\nurlpatterns = [path('tags/', TagView.as_view())]\n"),
         ];
         stitch_route_includes(&inv2, &mut p2, &[]);
-        assert_eq!(p2[0].routes, vec![Route { segments: vec!["api".into(), "tags".into()], view: "TagView".into(), method: None }]);
+        assert_eq!(p2[0].routes, vec![Route { segments: vec!["api".into(), "tags".into()], view: "TagView".into(), method: None, shape: vec!["api".into(), "tags".into()] }]);
     }
 }

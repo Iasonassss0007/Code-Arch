@@ -55,7 +55,9 @@ use std::path::Path;
 /// v15: `FileParse` gains `type_only_specs`, `Route` gains HTTP `method`,
 /// `FileParse` gains structured frontend HTTP calls and Python constant prefixes,
 /// and `cache/symbols.json` stores `type_only_edges` for runtime cycle filtering.
-pub const FORMAT: u32 = 15;
+/// v16: `Route` and `FrontendCall` gain parameter `shape`, generated OpenAPI TS/JS
+/// client files stay `FileClass::Source`, and `called_names` records `Class.method`.
+pub const FORMAT: u32 = 16;
 
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StoredFile {
