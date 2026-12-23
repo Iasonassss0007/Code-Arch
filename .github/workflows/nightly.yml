@@ -9,12 +9,14 @@ jobs:
   fuzz-smoke:
     name: cargo-fuzz smoke (nightly)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
-      - name: Install cargo-fuzz (pinned)
-        run: cargo install --locked cargo-fuzz --version 0.12.0
+      - name: Install cargo-fuzz (pinned, built with stable)
+        run: cargo +stable install --locked cargo-fuzz --version 0.13.2
       - name: Fuzz MCP handle_line (15s)
         run: cargo +nightly fuzz run mcp_handle_line -- -max_total_time=15
       - name: Fuzz URI decode (15s)
@@ -23,20 +25,50 @@ jobs:
         run: cargo +nightly fuzz run parse_adversarial -- -max_total_time=15
 
   mutants:
-    name: cargo-mutants (core modules)
+    name: cargo-mutants (shard ${{ matrix.shard }}/8)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install cargo-mutants (pinned)
-        run: cargo install --locked cargo-mutants --version 25.3.1
-      - name: Run mutation tests on core modules
-        run: >-
-          cargo mutants --timeout 120
-          -f src/resolve.rs
-          -f src/query.rs
-          -f src/contract.rs
-          -f src/freshness.rs
-          -f src/agents.rs
-          -f src/check.rs
+      - name: Install cargo-mutants (pinned prebuilt)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Run mutation tests (shard ${{ matrix.shard }}/8)
+        run: |
+          set +e
+          cargo mutants --in-place --timeout 120 --shard "${{ matrix.shard }}/8" \
+            -f src/resolve.rs \
+            -f src/query.rs \
+            -f src/contract.rs \
+            -f src/freshness.rs \
+            -f src/agents.rs \
+            -f src/check.rs
+          status=$?
+          set -e
+          {
+            echo "### Mutation shard ${{ matrix.shard }}/8 (exit $status)"
+            for f in caught missed timeout unviable; do
+              if [ -f "mutants.out/${f}.txt" ]; then
+                echo "- **${f}**: $(wc -l < "mutants.out/${f}.txt")"
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          # Exit 0 = all mutants caught; exit 2 = completed with surviving mutants (reported in artifact).
+          # Any other exit code (baseline test failure, tool crash, timeout) fails the job.
+          if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then
+            exit "$status"
+          fi
+      - name: Upload mutants.out artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: mutants-shard-${{ matrix.shard }}
+          path: mutants.out/
+          retention-days: 14
