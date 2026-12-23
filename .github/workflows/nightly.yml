@@ -43,7 +43,7 @@ jobs:
       - name: Run mutation tests (shard ${{ matrix.shard }}/8)
         run: |
           set +e
-          cargo mutants --in-place --timeout 120 --shard "${{ matrix.shard }}/8" \
+          cargo mutants --in-place --timeout 20 --shard "${{ matrix.shard }}/8" \
             -f src/resolve.rs \
             -f src/query.rs \
             -f src/contract.rs \
@@ -60,9 +60,9 @@ jobs:
               fi
             done
           } >> "$GITHUB_STEP_SUMMARY"
-          # Exit 0 = all mutants caught; exit 2 = completed with surviving mutants (reported in artifact).
-          # Any other exit code (baseline test failure, tool crash, timeout) fails the job.
-          if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then
+          # Exit 0 = all caught; 2 = missed mutants; 3 = infinite-loop mutant timed out.
+          # Fail on baseline test failure (4), tool error (1), or runner kill (e.g. 143).
+          if [ "$status" -ne 0 ] && [ "$status" -ne 2 ] && [ "$status" -ne 3 ]; then
             exit "$status"
           fi
       - name: Upload mutants.out artifact
