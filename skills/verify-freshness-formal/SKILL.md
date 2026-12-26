@@ -5,11 +5,11 @@ description: Run TLC formal verification on codearch's freshness and advisory-lo
 
 # verify-freshness-formal
 
-Formally verifies the freshness/rebuild state machine documented in `docs/VERIFY.md` using TLC (`tla2tools.jar` **v1.8.0**, SHA-256 `b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7`) and pairs it with a real multi-process Rust stress test.
+Formally verifies the freshness/rebuild state machine documented in `docs/VERIFY.md` using TLC (`tla2tools.jar` **v1.7.4**, SHA-256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`) and pairs it with a real multi-process Rust stress test.
 
 ## Sync Metadata
 
-- **Pinned `tla2tools` version:** `v1.8.0` (SHA-256 verified by `formal/freshness/run_tlc.py`)
+- **Pinned `tla2tools` version:** `v1.7.4` (SHA-256 verified by `formal/freshness/run_tlc.py`)
 - **Sync commit SHA:** `498dd47fcb7208f02038ad84b782bf70e202a7b1`
 - **Covered files & functions (1:1 action mapping):**
   - `src/freshness.rs::check` -> `CheckFreshness` / `CheckState`
