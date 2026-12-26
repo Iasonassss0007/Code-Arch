@@ -151,6 +151,8 @@ enum Commands {
     /// List first-party imports that point at files that do not exist; exits 1 when any are found
     BrokenImports {
         file: Option<String>,
+        #[arg(long, help = "Also find imports of Python modules deleted since this git ref (default: since the last commit)")]
+        base: Option<String>,
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help = "Maximum broken imports to print")]
         limit: Option<u64>,
         #[arg(long)]
@@ -562,7 +564,7 @@ fn run_command(command: &Commands) -> i32 {
             eprintln!("{}", fresh.summary_line());
             if report.ok { 0 } else { 1 }
         }
-        Commands::BrokenImports { file, limit, json, refresh, repo, codearch_dir } => {
+        Commands::BrokenImports { file, base, limit, json, refresh, repo, codearch_dir } => {
             let (repo, dir) = repo_and_dir(repo, codearch_dir);
             let target = match file.as_deref().map(|f| query::normalize_target(&repo, f)).transpose() {
                 Ok(t) => t,
@@ -577,9 +579,16 @@ fn run_command(command: &Commands) -> i32 {
                 eprintln!("{}", fresh.summary_line());
                 return 2;
             };
+            let broken = match codearch::deleted::broken_imports(&repo, &dir, base.as_deref(), &symbols.broken_imports) {
+                Ok(broken) => broken,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            };
             let analyzed = query::analyzed_paths(&dir);
             let out = codearch::check::answer_broken_imports(
-                &symbols.broken_imports,
+                &broken,
                 &analyzed,
                 target.as_deref(),
                 limit.map(|l| l as usize),

@@ -762,6 +762,80 @@ pub fn build_symbol_index(inv: &Inventory, parsed: &[FileParse], res: &Resolutio
     }
 }
 
+pub fn lost_python_imports(
+    inv: &Inventory,
+    parsed: &[FileParse],
+    package_dirs: &[String],
+    is_deleted: impl Fn(FileId) -> bool,
+) -> Vec<crate::cache::BrokenImport> {
+    let current = Inventory {
+        root: inv.root.clone(),
+        files: inv.files.iter().filter(|f| !is_deleted(f.id)).cloned().collect(),
+        skipped: Vec::new(),
+        manifests: Vec::new(),
+        excluded: Default::default(),
+    };
+    let (before, after) = (FileIndex::build(inv), FileIndex::build(&current));
+    let roots = python_roots_from(inv, package_dirs, &top_python_packages(inv));
+    let buf = &mut String::new();
+    let mut find = |spec: &str, dir: &str, index: &FileIndex<'_>| {
+        if spec.starts_with('.') {
+            return resolve_py_relative(spec, dir, index, buf);
+        }
+        resolve_dotted(spec, &roots, index, buf)
+            .or_else(|| resolve_py_sibling(spec, dir, index, buf))
+            .or_else(|| resolve_py_ancestor(spec, dir, index, buf))
+    };
+    let is_still_a_package = |id: FileId| {
+        let folder = inv.get(id).rel.strip_suffix("__init__.py");
+        folder.is_some_and(|folder| current.files.iter().any(|f| f.language.is_python() && f.rel.starts_with(folder)))
+    };
+
+    let installed = crate::profile::InstalledPython::read(&inv.root, package_dirs);
+    let is_replaced_by_package = |module: &str, old: FileId| {
+        let (rel, top) = (&inv.get(old).rel, module.split('.').next().unwrap_or(module));
+        let folder = rel.match_indices('/').map(|(end, _)| &rel[..=end]).find(|folder| folder.trim_end_matches('/').rsplit('/').next() == Some(top));
+        let is_still_local = folder.is_some_and(|folder| current.files.iter().any(|f| f.language.is_python() && f.rel.starts_with(folder)));
+        !top.is_empty() && !is_still_local && installed.provides(module)
+    };
+
+    let mut lost = Vec::new();
+    for p in parsed.iter().filter(|p| inv.get(p.file).language.is_python() && !is_deleted(p.file)) {
+        let (file, dir) = (&inv.get(p.file).rel, inv.get(p.file).dir());
+        let refs = p.refs.iter().map(|r| (r, false));
+        for (import, is_member) in refs.chain(p.py_members.iter().map(|m| (m, true))) {
+            let spec = import.specifier.strip_prefix(DJANGO_INCLUDE_MARKER).unwrap_or(&import.specifier);
+            let Some(old) = find(spec, dir, &before).filter(|id| is_deleted(*id)) else { continue };
+            if is_still_a_package(old) || find(spec, dir, &after).is_some() {
+                continue;
+            }
+            if is_replaced_by_package(if is_member { split_python_member(spec).0 } else { spec }, old) {
+                continue;
+            }
+            if is_member {
+                let (package, name) = split_python_member(spec);
+                let module = find(package, dir, &after).map(|id| std::fs::read_to_string(&inv.get(id).abs).unwrap_or_default());
+                if module.is_some_and(|text| may_define(&text, name)) {
+                    continue;
+                }
+            }
+            lost.push(crate::cache::BrokenImport { file: file.clone(), line: import.line, specifier: spec.to_string() });
+        }
+    }
+    lost
+}
+
+fn split_python_member(spec: &str) -> (&str, &str) {
+    let name = spec.rsplit('.').next().unwrap_or(spec);
+    let package = &spec[..spec.len() - name.len()];
+    let is_relative_only = package.bytes().all(|b| b == b'.');
+    (if is_relative_only { package } else { package.trim_end_matches('.') }, name)
+}
+
+fn may_define(module: &str, name: &str) -> bool {
+    module.contains("import *") || module.contains("__getattr__") || module.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == name)
+}
+
 fn package_importers(inv: &Inventory, res: &Resolution) -> BTreeMap<String, Vec<String>> {
     let mut packages: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (id, names) in res.file_externals.iter().enumerate() {

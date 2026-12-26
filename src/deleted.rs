@@ -1,4 +1,4 @@
-use crate::cache::{Store, StoredFile, sha_hex};
+use crate::cache::{BrokenImport, Store, StoredFile, sha_hex};
 use crate::inventory::{self, Inventory};
 use crate::query::{ImportMap, RouteMap};
 use crate::types::{FileId, FileRecord, Language};
@@ -12,6 +12,21 @@ pub struct DeletedLinks {
     pub importers: ImportMap,
     pub routes: RouteMap,
     pub unrecovered: Vec<String>,
+    pub lost_python_imports: Vec<BrokenImport>,
+}
+
+pub fn broken_imports(repo: &Path, dir: &Path, base: Option<&str>, indexed: &[BrokenImport]) -> Result<Vec<BrokenImport>, String> {
+    let changed = match git::changed_files(repo, base) {
+        Ok(paths) => paths,
+        Err(e) if base.is_some() => return Err(e),
+        Err(_) => Vec::new(),
+    };
+    let python: Vec<String> = changed.into_iter().filter(|p| Language::from_path(Path::new(p)).is_some_and(|l| l.is_python())).collect();
+    let mut broken = links(repo, dir, base, &python).lost_python_imports;
+    broken.extend_from_slice(indexed);
+    broken.sort();
+    broken.dedup();
+    Ok(broken)
 }
 
 pub fn links(repo: &Path, dir: &Path, base: Option<&str>, changed: &[String]) -> DeletedLinks {
@@ -53,6 +68,7 @@ fn resolve_with(repo: &Path, dir: &Path, restored: &HashMap<String, String>) -> 
         importers,
         routes: query::parse_routes(&contract::routes_markdown(&inv, &restored_routes)),
         unrecovered: Vec::new(),
+        lost_python_imports: resolve::lost_python_imports(&inv, &parsed, &profile.package_dirs, is_restored),
     })
 }
 

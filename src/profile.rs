@@ -632,6 +632,116 @@ fn normalize_py_dep(spec: &str) -> String {
     spec[..end].trim().to_ascii_lowercase()
 }
 
+const PYTHON_STDLIB: &[&str] = &[
+    "abc", "aifc", "annotationlib", "argparse", "array", "ast", "asynchat", "asyncio", "asyncore", "atexit", "audioop", "base64",
+    "bdb", "binascii", "binhex", "bisect", "builtins", "bz2", "cProfile", "calendar", "cgi", "cgitb", "chunk", "cmath", "cmd",
+    "code", "codecs", "codeop", "collections", "colorsys", "compileall", "compression", "concurrent", "configparser",
+    "contextlib", "contextvars", "copy", "copyreg", "crypt", "csv", "ctypes", "curses", "dataclasses", "datetime", "dbm",
+    "decimal", "difflib", "dis", "distutils", "doctest", "dummy_threading", "email", "encodings", "ensurepip", "enum", "errno",
+    "faulthandler", "fcntl", "filecmp", "fileinput", "fnmatch", "formatter", "fractions", "ftplib", "functools", "gc",
+    "genericpath", "getopt", "getpass", "gettext", "glob", "graphlib", "grp", "gzip", "hashlib", "heapq", "hmac", "html", "http",
+    "imaplib", "imghdr", "imp", "importlib", "inspect", "io", "ipaddress", "itertools", "json", "keyword", "linecache", "locale",
+    "logging", "lzma", "macpath", "mailbox", "mailcap", "marshal", "math", "mimetypes", "mmap", "modulefinder", "msilib",
+    "msvcrt", "multiprocessing", "netrc", "nis", "nntplib", "nt", "ntpath", "nturl2path", "numbers", "opcode", "operator",
+    "optparse", "os", "ossaudiodev", "parser", "pathlib", "pdb", "pickle", "pickletools", "pipes", "pkgutil", "platform",
+    "plistlib", "poplib", "posix", "posixpath", "pprint", "profile", "pstats", "pty", "pwd", "py_compile", "pyclbr", "pydoc",
+    "pydoc_data", "pyexpat", "queue", "quopri", "random", "re", "readline", "reprlib", "resource", "rlcompleter", "runpy",
+    "sched", "secrets", "select", "selectors", "shelve", "shlex", "shutil", "signal", "site", "smtpd", "smtplib", "sndhdr",
+    "socket", "socketserver", "spwd", "sqlite3", "sre_compile", "sre_constants", "sre_parse", "ssl", "stat", "statistics",
+    "string", "stringprep", "struct", "subprocess", "sunau", "symbol", "symtable", "sys", "sysconfig", "syslog", "tabnanny",
+    "tarfile", "telnetlib", "tempfile", "termios", "textwrap", "threading", "time", "timeit", "tkinter", "token", "tokenize",
+    "tomllib", "trace", "traceback", "tracemalloc", "tty", "turtle", "turtledemo", "types", "typing", "unicodedata", "unittest",
+    "urllib", "uu", "uuid", "venv", "warnings", "wave", "weakref", "webbrowser", "winreg", "winsound", "wsgiref", "xdrlib", "xml",
+    "xmlrpc", "zipapp", "zipfile", "zipimport", "zlib", "zoneinfo",
+];
+
+const PYTHON_STDLIB_PACKAGES: &[&str] = &[
+    "asyncio", "collections", "compression", "concurrent", "ctypes", "curses", "dbm", "distutils", "email", "encodings", "html",
+    "http", "importlib", "json", "logging", "multiprocessing", "os", "pathlib", "sqlite3", "string", "sysconfig", "tkinter",
+    "unittest", "urllib", "wsgiref", "xml", "xmlrpc", "zoneinfo",
+];
+
+const PYTHON_MODULES_WITH_ANOTHER_PACKAGE_NAME: &[(&str, &str)] = &[
+    ("attr", "attrs"),
+    ("bs4", "beautifulsoup4"),
+    ("cv2", "opencv_python"),
+    ("pil", "pillow"),
+    ("pkg_resources", "setuptools"),
+    ("rest_framework", "djangorestframework"),
+    ("sklearn", "scikit_learn"),
+];
+
+pub struct InstalledPython {
+    packages: BTreeSet<String>,
+}
+
+impl InstalledPython {
+    pub fn read(root: &Path, package_dirs: &[String]) -> Self {
+        let mut names = BTreeSet::new();
+        for dir in package_dirs.iter().map(|d| root.join(d)).chain([root.to_path_buf()]) {
+            let text = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+            let mut listed = Profile::default();
+            read_requirements(&dir, &mut listed);
+            names.extend(listed.deps);
+            for entry in std::fs::read_dir(dir.join("requirements")).into_iter().flatten().flatten() {
+                names.extend(requirement_names(&std::fs::read_to_string(entry.path()).unwrap_or_default()));
+            }
+            read_dependency_sections(&text("pyproject.toml"), &mut names);
+            read_dependency_sections(&text("Pipfile"), &mut names);
+            if let Some((_, list)) = text("setup.py").split_once("install_requires") {
+                flush_py_deps(list.split(']').next().unwrap_or_default(), &mut names);
+            }
+            if let Some((_, list)) = text("setup.cfg").split_once("install_requires") {
+                let list: Vec<&str> = list.trim_start_matches([' ', '=']).lines().take_while(|l| l.is_empty() || l.starts_with([' ', '\t'])).collect();
+                names.extend(requirement_names(&list.join("\n")));
+            }
+        }
+        Self { packages: names.into_iter().map(|name| name.replace(['-', '.'], "_")).collect() }
+    }
+
+    pub fn provides(&self, module: &str) -> bool {
+        let top = module.split('.').next().unwrap_or(module);
+        if PYTHON_STDLIB.contains(&top) && (top == module || PYTHON_STDLIB_PACKAGES.contains(&top)) {
+            return true;
+        }
+        let top = top.to_ascii_lowercase();
+        let other_name = PYTHON_MODULES_WITH_ANOTHER_PACKAGE_NAME.iter().find(|(name, _)| *name == top).map(|(_, package)| *package);
+        self.packages.iter().any(|package| {
+            Some(package.as_str()) == other_name || ["", "py", "python_", "django_"].iter().any(|prefix| package.strip_prefix(prefix) == Some(&top))
+        })
+    }
+}
+
+fn read_dependency_sections(text: &str, names: &mut BTreeSet<String>) {
+    let (mut section, mut in_list) = ("", false);
+    for line in text.lines().map(str::trim) {
+        if !in_list && line.starts_with('[') && line.ends_with(']') {
+            section = line.trim_matches(['[', ']']).trim();
+            continue;
+        }
+        let (key, value) = line.split_once('=').map_or((line, ""), |(key, value)| (key.trim(), value.trim()));
+        let is_dependency_list = matches!((section, key), ("project", "dependencies") | ("tool.uv", "dev-dependencies"))
+            || matches!(section, "project.optional-dependencies" | "dependency-groups");
+        if in_list {
+            flush_py_deps(line, names);
+        } else if is_dependency_list {
+            flush_py_deps(value, names);
+            in_list = value.starts_with('[');
+        } else if matches!(section, "packages" | "dev-packages") || (section.starts_with("tool.poetry") && section.ends_with("dependencies")) {
+            names.insert(normalize_py_dep(key.trim_matches('"')));
+        }
+        in_list &= !line.trim_end_matches(',').ends_with(']');
+    }
+}
+
+fn requirement_names(text: &str) -> impl Iterator<Item = String> {
+    text.lines()
+        .map(|raw| raw.split('#').next().unwrap_or("").trim())
+        .filter(|line| !line.starts_with('-') && !line.contains("://"))
+        .map(normalize_py_dep)
+        .filter(|dep| !dep.is_empty())
+}
+
 fn read_requirements(root: &Path, p: &mut Profile) {
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
@@ -639,16 +749,7 @@ fn read_requirements(root: &Path, p: &mut Profile) {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
-        for raw in text.lines() {
-            let line = raw.split('#').next().unwrap_or("").trim();
-            if line.is_empty() || line.starts_with('-') || line.contains("://") {
-                continue;
-            }
-            let dep = normalize_py_dep(line);
-            if !dep.is_empty() {
-                p.deps.insert(dep);
-            }
-        }
+        p.deps.extend(requirement_names(&text));
     }
 }
 
@@ -1066,6 +1167,30 @@ mod tests {
         assert_eq!(rebase("packages/web", "../shared/*"), "packages/shared/*");
         assert_eq!(rebase("packages/web", "."), "packages/web");
         assert!(is_generic_entry("pkg/__main__.py") && !is_generic_entry("pkg/models.py"));
+    }
+
+    #[test]
+    fn installed_python_reads_every_dependency_file() {
+        let dir = tmp_dir("installed-python");
+        let files = [
+            ("requirements-dev.txt", "PyYAML==6.0\n"),
+            ("requirements/base.txt", "beautifulsoup4>=4\n-r other.txt\n"),
+            ("pyproject.toml", "[project]\nname = \"helper\"\ndependencies = [\n  \"tomlkit[extra]>=1\",\n]\n[project.optional-dependencies]\ntest = [\"pytest-mock\"]\n[tool.poetry.group.dev.dependencies]\nblack = \"*\"\n[tool.ruff]\nselect = [\"near\"]\n"),
+            ("Pipfile", "[packages]\nrequests = \"*\"\n"),
+            ("setup.py", "setup(install_requires=['six>=1.0'], py_modules=['job'])\n"),
+            ("api/setup.cfg", "[options]\ninstall_requires =\n    attrs\npackages = moved\n"),
+        ];
+        for (name, text) in files {
+            write_tree(&dir.join(name), text);
+        }
+        let installed = InstalledPython::read(&dir, &["api".to_string()]);
+        for module in ["yaml", "bs4", "tomlkit.items", "pytest_mock", "black", "requests", "six.moves", "attr", "tomllib", "xml.etree", "platform"] {
+            assert!(installed.provides(module), "{module}");
+        }
+        for module in ["helper", "near", "job", "moved", "extra", "platform.db", "test.helpers", "options"] {
+            assert!(!installed.provides(module), "{module}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
