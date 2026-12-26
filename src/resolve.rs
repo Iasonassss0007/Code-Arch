@@ -142,6 +142,7 @@ struct ResolveCtx<'a> {
     py_roots: &'a [String],
     py_local: &'a FastSet<&'a str>,
     index: &'a FileIndex<'a>,
+    local_dirs: &'a FastSet<&'a str>,
     go_dir_files: &'a FastMap<&'a str, Vec<FileId>>,
     go_dir_symbols: &'a FastMap<(&'a str, &'a str), Vec<FileId>>,
     rust_crate_roots: &'a [(String, String)],
@@ -239,6 +240,18 @@ fn resolve_file<'a>(p: &'a FileParse, ctx: &ResolveCtx<'a>, buf: &mut String) ->
         if !spec.starts_with('.') && mappings.local_packages.contains(&package_name(spec)) {
             fr.attempts += 1;
             fr.unresolved.push((from, spec.to_string()));
+            continue;
+        }
+        let mapped = tsconfig_targets(spec, from_dir, mappings, ctx.local_dirs);
+        if !mapped.is_empty() {
+            if is_asset(spec) {
+                fr.asset_refs += 1;
+            } else if mapped.iter().any(|target| on_disk(&inv.root, target)) {
+                fr.excluded_refs += 1;
+            } else {
+                fr.attempts += 1;
+                fr.unresolved.push((from, spec.to_string()));
+            }
             continue;
         }
         if is_external_specifier(spec) || is_unaliased_scoped(spec, mappings) {
@@ -631,6 +644,7 @@ pub fn resolve_all(inv: &Inventory, parsed: &[FileParse], mappings: &PathMapping
         py_roots: &py_roots,
         py_local: &py_local,
         index: &index,
+        local_dirs: &local_dirs(inv),
         go_dir_files: &go_dir_files,
         go_dir_symbols: &go_dir_symbols,
         rust_crate_roots: &rust_crate_roots,
@@ -741,7 +755,34 @@ pub fn build_symbol_index(inv: &Inventory, parsed: &[FileParse], res: &Resolutio
         default_exports,
         incoming,
         type_only_edges,
+        broken_imports: broken_imports(inv, parsed, res),
     }
+}
+
+fn broken_imports(inv: &Inventory, parsed: &[FileParse], res: &Resolution) -> Vec<crate::cache::BrokenImport> {
+    let is_local_package = |dotted: &str| {
+        let top = dotted.split('.').next().unwrap_or(dotted);
+        inv.files.iter().any(|f| f.dir().split('/').any(|segment| segment == top))
+    };
+    let mut out: Vec<crate::cache::BrokenImport> = res
+        .unresolved
+        .iter()
+        .filter(|(_, spec)| !spec.is_empty() && spec.strip_prefix(DJANGO_INCLUDE_MARKER).is_none_or(is_local_package))
+        .flat_map(|(id, spec)| {
+            let lines = parsed[*id].refs.iter().filter(move |r| r.specifier == *spec).map(|r| r.line);
+            lines.map(move |line| crate::cache::BrokenImport {
+                file: inv.get(*id).rel.clone(),
+                line,
+                specifier: match spec.strip_prefix("mod:") {
+                    Some(module) => format!("mod {module}"),
+                    None => spec.strip_prefix(DJANGO_INCLUDE_MARKER).unwrap_or(spec).to_string(),
+                },
+            })
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn strip_spec_query(spec: &str) -> &str {
@@ -783,11 +824,7 @@ fn resolve_bare(spec: &str, from_dir: &str, mappings: &PathMappings, index: &Fil
     if spec.starts_with('#') {
         return resolve_hash_import(spec, from_dir, mappings, index, buf);
     }
-    let chosen = mappings
-        .scopes
-        .iter()
-        .filter(|s| !s.dir.is_empty() && scope_covers(&s.dir, from_dir))
-        .max_by_key(|s| s.dir.len());
+    let chosen = governing_scope(mappings, from_dir);
     if let Some(scope) = chosen
         && let Some(id) = paths_hit(&scope.paths, spec, index, &[], buf)
     {
@@ -814,6 +851,53 @@ fn resolve_bare(spec: &str, from_dir: &str, mappings: &PathMappings, index: &Fil
         }
     }
     resolve_workspace(spec, &mappings.workspace_packages, index, buf)
+}
+
+fn governing_scope<'a>(mappings: &'a PathMappings, from_dir: &str) -> Option<&'a profile::PathScope> {
+    mappings
+        .scopes
+        .iter()
+        .filter(|s| !s.dir.is_empty() && scope_covers(&s.dir, from_dir))
+        .max_by_key(|s| s.dir.len())
+}
+
+fn local_dirs(inv: &Inventory) -> FastSet<&str> {
+    let mut dirs: FastSet<&str> = FastSet::default();
+    dirs.insert("");
+    for file in &inv.files {
+        let mut dir = file.dir();
+        while dirs.insert(dir) {
+            dir = dir.rsplit_once('/').map_or("", |(parent, _)| parent);
+        }
+    }
+    dirs
+}
+
+fn tsconfig_targets(spec: &str, from_dir: &str, mappings: &PathMappings, local_dirs: &FastSet<&str>) -> Vec<String> {
+    let spec = strip_spec_query(spec);
+    if spec.starts_with('.') {
+        return Vec::new();
+    }
+    let scope = governing_scope(mappings, from_dir);
+    let mut targets = Vec::new();
+    for (pattern, mapped) in scope.map_or(&mappings.paths, |s| &s.paths).iter().filter(|(pattern, _)| pattern != "*") {
+        let Some(tail) = match_alias_slice(pattern, spec) else { continue };
+        for target in mapped {
+            let fixed = target.split('*').next().unwrap_or(target);
+            if local_dirs.contains(fixed.rsplit_once('/').map_or("", |(dir, _)| dir)) {
+                targets.push(target.replacen('*', tail, 1));
+            }
+        }
+    }
+    if let Some((head, _)) = spec.split_once('/') {
+        for base in [scope.and_then(|s| s.base_url.as_deref()), mappings.base_url.as_deref()].into_iter().flatten() {
+            let prefix = if base.is_empty() || base == "." { String::new() } else { format!("{base}/") };
+            if local_dirs.contains(format!("{prefix}{head}").as_str()) {
+                targets.push(format!("{prefix}{spec}"));
+            }
+        }
+    }
+    targets
 }
 
 fn scope_covers(dir: &str, from_dir: &str) -> bool {

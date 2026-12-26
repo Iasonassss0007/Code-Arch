@@ -30,6 +30,7 @@ EXPECTED_TOOLS: dict[str, set[str]] = {
     "impact": {"paths", "base", "depth", "limit", "tests_only", "repo"},
     "cycles": {"path", "include_types", "limit", "repo"},
     "check": {"config", "include_types", "limit", "repo"},
+    "broken_imports": {"path", "limit", "repo"},
 }
 
 
@@ -253,7 +254,7 @@ def main() -> int:
         client = McpClient(exe, cache_dir, spawned_pids)
         doctor = run_doctor(exe, client, fx_repo)
 
-        # Drive all 6 tools on real FastAPI fixture
+        # Drive all 7 tools on real FastAPI fixture
         # (a) Cold auto-index via route_callers
         rc_read, err = client.call_tool("route_callers", {"view": "read_items"})
         assert not err, f"route_callers read_items returned error: {rc_read}"
@@ -317,6 +318,16 @@ def main() -> int:
 
         chk_res, err = client.call_tool("check", {"repo": str(cyc_repo)})
         assert not err and chk_res["ok"] is False and len(chk_res["violations"]) == 1, chk_res
+
+        broken_before, err = client.call_tool("broken_imports", {"repo": str(cyc_repo)})
+        assert not err and broken_before["count"] == 0, broken_before
+        (cyc_repo / "src" / "db" / "pool.ts").unlink()
+        broken_after, err = client.call_tool("broken_imports", {"repo": str(cyc_repo)})
+        assert not err and broken_after["broken"] == [
+            {"file": "src/ui/view.ts", "line": 1, "specifier": "../db/pool"}
+        ], broken_after
+        impact_deleted, err = client.call_tool("impact", {"repo": str(cyc_repo)})
+        assert not err and [x["path"] for x in impact_deleted["affected_source"]] == ["src/ui/view.ts"], impact_deleted
 
         # (i) Concurrent multi-process MCP clients hitting one stale repo + shared external cache
         conc_file = fx_repo / "frontend" / "src" / "components" / "Items" / "ConcReader.tsx"

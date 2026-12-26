@@ -140,6 +140,7 @@ impl Server {
             "impact" => self.call_impact(id, args),
             "cycles" => self.call_cycles(id, args),
             "check" => self.call_check(id, args),
+            "broken_imports" => self.call_broken_imports(id, args),
             _ => error_reply(Some(id), -32602, &format!("Unknown tool: {name}")),
         }
     }
@@ -374,11 +375,13 @@ impl Server {
             Err(e) => return tool_error(id, &missing_index_error(&e, &fresh)),
         };
         let routes = self.load_routes(&dir, &repo).ok();
+        let deleted = crate::deleted::links(&repo, &dir, base, &changed);
         let req = query::ImpactQuery {
             changed: &changed,
             depth,
             limit,
             tests_only,
+            deleted: &deleted,
         };
         reply_outcome(id, query::answer_impact(&loaded.reverse, routes.as_deref(), &req, fresh))
     }
@@ -456,6 +459,33 @@ impl Server {
         let report = crate::check::evaluate_with_cycle_graph(&loaded.forward, &cycle_graph, &cfg);
         let json = crate::check::check_json_limited(&report, limit, &fresh);
         result_reply(id, serde_json::json!({"content": [{"type": "text", "text": json}]}))
+    }
+
+    fn call_broken_imports(&self, id: &serde_json::Value, args: &serde_json::Value) -> serde_json::Value {
+        let path = match args.get("path") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.trim()),
+            _ => return tool_error(id, "broken_imports 'path' must be a non-empty string"),
+        };
+        let limit = match parse_positive_usize(args.get("limit"), "broken_imports 'limit'") {
+            Ok(v) => v,
+            Err(msg) => return tool_error(id, &msg),
+        };
+        let (repo, dir) = self.resolve_context(args, path);
+        let target = match path.map(|p| query::normalize_target(&repo, p)).transpose() {
+            Ok(t) => t,
+            Err(e) => return tool_error(id, &e),
+        };
+        let fresh = freshness::resolve(&repo, &dir, self.refresh);
+        let symbols = match self.load_symbols(&dir, &repo) {
+            Ok(s) => s,
+            Err(e) => return tool_error(id, &missing_index_error(&e, &fresh)),
+        };
+        let analyzed = query::analyzed_paths(&dir);
+        reply_outcome(
+            id,
+            crate::check::answer_broken_imports(&symbols.broken_imports, &analyzed, target.as_deref(), limit, fresh),
+        )
     }
 }
 
@@ -581,6 +611,18 @@ fn tools_list() -> serde_json::Value {
                     "properties": {
                         "config": {"type": "string", "description": "Config path (default <repo>/.codearch.toml)."},
                         "include_types": {"type": "boolean", "description": "Include TypeScript type-only imports in max_cycles (default false)."},
+                        "limit": limit_prop,
+                        "repo": repo_prop
+                    }
+                }
+            },
+            {
+                "name": "broken_imports",
+                "description": "First-party imports that point at files that do not exist. Run after moving, renaming, or deleting files.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Only imports written in this file."},
                         "limit": limit_prop,
                         "repo": repo_prop
                     }
@@ -789,7 +831,7 @@ mod tests {
         ]);
         assert_eq!(replies.len(), 8);
         assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
-        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 6);
+        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 7);
         assert_eq!(
             replies[1]["result"]["tools"][2]["inputSchema"]["oneOf"],
             serde_json::json!([{"required": ["view"]}, {"required": ["path"]}])

@@ -1,6 +1,7 @@
 //! Query interface: parses `.codearch/imports.md` and `.codearch/routes.md`,
 //! executes lookups, and formats unified text/JSON answers for CLI and MCP.
 
+use crate::deleted::DeletedLinks;
 use crate::freshness::{self, Freshness};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
@@ -482,6 +483,11 @@ fn suggest_paths_with(index: &ImportMap, analyzed: &BTreeSet<String>, query: &st
 fn file_stem_lower(path: &str) -> &str {
     let base = path.rsplit('/').next().unwrap_or(path);
     base.rsplit_once('.').map_or(base, |(stem, _)| stem)
+}
+
+pub fn undo_msys_rewrite(path: &str) -> &str {
+    let is_shell_root = |end: usize| Path::new(&path[..end]).join("usr/bin/msys-2.0.dll").is_file();
+    path.match_indices('/').map(|(i, _)| i).find(|&i| i > 0 && is_shell_root(i)).map_or(path, |i| &path[i..])
 }
 
 pub fn normalize_route_path(path: &str) -> String {
@@ -1131,6 +1137,7 @@ pub struct ImpactQuery<'a> {
     pub depth: Option<usize>,
     pub limit: Option<usize>,
     pub tests_only: bool,
+    pub deleted: &'a DeletedLinks,
 }
 
 pub fn answer_impact(
@@ -1139,7 +1146,22 @@ pub fn answer_impact(
     req: &ImpactQuery<'_>,
     fresh: Freshness,
 ) -> LookupOutcome {
-    let mut report = compute_impact(index, routes, req.changed, req.depth);
+    let deleted = req.deleted;
+    let mut report = if deleted.paths.is_empty() {
+        compute_impact(index, routes, req.changed, req.depth)
+    } else {
+        let mut index = index.clone();
+        for (target, importers) in &deleted.importers {
+            let known = index.entry(target.clone()).or_default();
+            known.extend(importers.iter().cloned());
+        }
+        let mut routes = routes.cloned().unwrap_or_default();
+        for (view, entries) in &deleted.routes {
+            routes.entry(view.clone()).or_default().extend(entries.iter().cloned());
+        }
+        compute_impact(&index, Some(&routes), req.changed, req.depth)
+    };
+    report.affected_tests.retain(|(path, _)| !deleted.paths.contains(path));
     let total_source = report.affected_source.len();
     let total_tests = report.affected_tests.len();
     let src_truncated = !req.tests_only && req.limit.is_some_and(|cap| total_source > cap);
@@ -1149,11 +1171,16 @@ pub fn answer_impact(
         report.affected_tests.truncate(cap);
     }
     let fj = fresh.to_json();
-    let json = if src_truncated || tests_truncated {
+    let json = if src_truncated || tests_truncated || !deleted.unrecovered.is_empty() {
         let mut val: serde_json::Value =
             serde_json::from_str(&impact_json_with(&report, req.tests_only, &fj)).unwrap_or_default();
         if let Some(obj) = val.as_object_mut() {
-            obj.insert("truncated".into(), serde_json::json!(true));
+            if !deleted.unrecovered.is_empty() {
+                obj.insert("not_analyzed".into(), serde_json::json!(deleted.unrecovered));
+            }
+            if src_truncated || tests_truncated {
+                obj.insert("truncated".into(), serde_json::json!(true));
+            }
             if src_truncated {
                 obj.insert("total_source".into(), serde_json::json!(total_source));
             }
@@ -1173,7 +1200,9 @@ pub fn answer_impact(
     let miss = empty.then(|| {
         let noun = if req.tests_only { "affected tests" } else { "affected files or tests" };
         let tail = if fresh.is_stale() { ", or the index is stale" } else { "" };
-        if report.changed.is_empty() {
+        if !deleted.unrecovered.is_empty() {
+            format!("cannot tell what is affected: {} not found on disk or in git", deleted.unrecovered.join(", "))
+        } else if report.changed.is_empty() {
             "no changed files detected".into()
         } else {
             format!("no {noun} for {} changed file(s){tail}", report.changed.len())
@@ -1217,7 +1246,7 @@ pub fn answer_impact(
         }
         out
     };
-    LookupOutcome { freshness: fresh, text, json, miss, not_in_index: false }
+    LookupOutcome { freshness: fresh, text, json, miss, not_in_index: empty && !deleted.unrecovered.is_empty() }
 }
 
 pub struct ImportersQuery<'a> {
@@ -1540,7 +1569,7 @@ mod tests {
         let impact_out = answer_impact(
             &imports,
             None,
-            &ImpactQuery { changed: &changed, depth: None, limit: Some(1), tests_only: false },
+            &ImpactQuery { changed: &changed, depth: None, limit: Some(1), tests_only: false, deleted: &DeletedLinks::default() },
             fresh(),
         );
         assert!(impact_out.text.contains("... and 2 more (3 total)"));
@@ -1556,7 +1585,7 @@ mod tests {
         let tests_only = answer_impact(
             &imports,
             None,
-            &ImpactQuery { changed: &changed, depth: None, limit: Some(1), tests_only: true },
+            &ImpactQuery { changed: &changed, depth: None, limit: Some(1), tests_only: true, deleted: &DeletedLinks::default() },
             fresh(),
         );
         assert_eq!(tests_only.text, "src/a.test.ts\n");
@@ -1614,7 +1643,7 @@ mod tests {
             vec![SymbolEdge { from: "src/Page.tsx".into(), imported: "Btn".into(), exported: None }],
         );
 
-        let symbols = SymbolIndex { version: crate::cache::FORMAT, default_exports, incoming, type_only_edges: BTreeMap::new() };
+        let symbols = SymbolIndex { version: crate::cache::FORMAT, default_exports, incoming, type_only_edges: BTreeMap::new(), broken_imports: Vec::new() };
 
         let hits = symbol_importers(&symbols, "src/auth/token.ts", "signToken", None);
         assert_eq!(

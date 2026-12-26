@@ -146,6 +146,20 @@ enum Commands {
         #[arg(long)]
         codearch_dir: Option<PathBuf>,
     },
+    /// List first-party imports that point at files that do not exist; exits 1 when any are found
+    BrokenImports {
+        file: Option<String>,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help = "Maximum broken imports to print")]
+        limit: Option<u64>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, help = REFRESH_HELP)]
+        refresh: bool,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        codearch_dir: Option<PathBuf>,
+    },
     /// Start the stdio MCP server for AI coding agents
     Mcp {
         #[arg(long, conflicts_with = "no_refresh")]
@@ -385,7 +399,7 @@ fn run_command(command: &Commands) -> i32 {
             let routes = query::parse_routes(&text);
             let imports = query::index_text(&dir, "imports.md", "").ok().map(|t| query::parse_imports(&t));
             let target = match (path.as_deref(), view.as_deref()) {
-                (Some(p), _) => CallersTarget::Path(p),
+                (Some(p), _) => CallersTarget::Path(query::undo_msys_rewrite(p)),
                 (None, Some(v)) => CallersTarget::View(v),
                 (None, None) => {
                     eprintln!("callers needs a view name or --path");
@@ -428,11 +442,16 @@ fn run_command(command: &Commands) -> i32 {
             };
             let imports = query::parse_imports(&text);
             let routes = query::index_text(&dir, "routes.md", "").ok().map(|t| query::parse_routes(&t));
+            let deleted = codearch::deleted::links(&repo, &dir, base.as_deref(), &changed);
+            if !deleted.unrecovered.is_empty() {
+                eprintln!("warning: not found on disk or in git, so not analyzed: {}", deleted.unrecovered.join(", "));
+            }
             let req = query::ImpactQuery {
                 changed: &changed,
                 depth: depth.map(|d| d as usize),
                 limit: limit.map(|l| l as usize),
                 tests_only: *tests_only,
+                deleted: &deleted,
             };
             emit_outcome(query::answer_impact(&imports, routes.as_ref(), &req, fresh), *json)
         }
@@ -505,6 +524,33 @@ fn run_command(command: &Commands) -> i32 {
             }
             eprintln!("{}", fresh.summary_line());
             if report.ok { 0 } else { 1 }
+        }
+        Commands::BrokenImports { file, limit, json, refresh, repo, codearch_dir } => {
+            let (repo, dir) = repo_and_dir(repo, codearch_dir);
+            let target = match file.as_deref().map(|f| query::normalize_target(&repo, f)).transpose() {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            };
+            let fresh = codearch::freshness::resolve(&repo, &dir, *refresh);
+            let Some(symbols) = codearch::cache::SymbolIndex::load(&dir) else {
+                eprintln!("no usable index under {}; pass --refresh or run codearch {} first", dir.display(), repo.display());
+                eprintln!("{}", fresh.summary_line());
+                return 2;
+            };
+            let analyzed = query::analyzed_paths(&dir);
+            let out = codearch::check::answer_broken_imports(
+                &symbols.broken_imports,
+                &analyzed,
+                target.as_deref(),
+                limit.map(|l| l as usize),
+                fresh,
+            );
+            let found_broken = out.miss.is_none();
+            let code = emit_outcome(out, *json);
+            if found_broken { 1 } else { code }
         }
         Commands::Mcp { refresh: _, no_refresh, repo, codearch_dir } => {
             let server = codearch::mcp::Server::auto(repo.clone(), codearch_dir.clone()).with_refresh(!*no_refresh);

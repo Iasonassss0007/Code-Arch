@@ -28,7 +28,7 @@ fn mcp_tools_agents_block_and_skill_md_describe_the_same_tool_set_and_params() {
         .iter()
         .map(|t| t["name"].as_str().expect("tool name").to_string())
         .collect();
-    assert_eq!(mcp_names.len(), 6, "expected 6 MCP tools, got {mcp_names:?}");
+    assert_eq!(mcp_names.len(), 7, "expected 7 MCP tools, got {mcp_names:?}");
 
     let agents_block = codearch::agents::block(true);
     let skill_md =

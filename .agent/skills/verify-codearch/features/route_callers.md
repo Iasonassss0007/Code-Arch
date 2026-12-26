@@ -9,5 +9,6 @@
   - Zero-caller routes (`read_item`) stay in `routes.md` and return `matches: [{..., callers: []}]` (not a missing-view error).
   - `--path /api/v1/items/` returns only collection routes (`create_item`, `read_items`), not `/{id}` item routes.
 - **Gotchas:**
+  - Git Bash rewrites `--path /api/x` to `<Git root>/api/x`; the CLI undoes the rewrite.
   - React Query `queryKey: ["items"]` and TanStack Router `createFileRoute` must never produce false callers.
   - `view` and `path` are mutually exclusive; passing neither or both returns an error.

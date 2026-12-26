@@ -19,8 +19,9 @@ use crate::cache::StoredGit;
 use crate::inventory::Inventory;
 use crate::types::{FileClass, FileId};
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Commits read from the tip. Enough history to see coupling, little enough to
 /// stay fast on a repository with a decade behind it.
@@ -308,39 +309,19 @@ fn normalize(pairs: &mut [((FileId, FileId), f64)]) {
 /// (staged, unstaged, and untracked non-ignored files), or relative to `base`
 /// (from `merge-base(base, HEAD)` through the current working tree).
 pub fn changed_files(root: &Path, base: Option<&str>) -> Result<Vec<String>, String> {
-    let run_git = |args: &[&str]| -> Result<String, String> {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(args)
-            .output()
-            .map_err(|e| format!("failed to run git: {e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(if err.is_empty() {
-                format!("git {} failed with status {}", args.join(" "), out.status)
-            } else {
-                err
-            });
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    };
+    let name_only = |rev: &str| run_git(root, &["diff", "--name-only", "--no-renames", "--relative", rev]);
 
     let mut paths = Vec::new();
-    if let Some(base_ref) = base {
-        let diff_out = match run_git(&["merge-base", base_ref, "HEAD"]) {
-            Ok(mb) if !mb.trim().is_empty() => run_git(&["diff", "--name-only", mb.trim()])?,
-            _ => run_git(&["diff", "--name-only", base_ref])?,
-        };
-        paths.extend(parse_name_only(&diff_out));
+    if base.is_some() {
+        paths.extend(parse_name_only(&name_only(&comparison_revision(root, base))?));
     } else {
-        match run_git(&["diff", "--name-only", "HEAD"]) {
+        match name_only("HEAD") {
             Ok(out) => paths.extend(parse_name_only(&out)),
             Err(err) => {
                 // Unborn HEAD (fresh repo with no commits): fall back to staged + unstaged.
-                if run_git(&["rev-parse", "--verify", "HEAD"]).is_err() {
-                    paths.extend(parse_name_only(&run_git(&["diff", "--name-only", "--cached"])?));
-                    paths.extend(parse_name_only(&run_git(&["diff", "--name-only"])?));
+                if run_git(root, &["rev-parse", "--verify", "HEAD"]).is_err() {
+                    paths.extend(parse_name_only(&name_only("--cached")?));
+                    paths.extend(parse_name_only(&run_git(root, &["diff", "--name-only", "--relative"])?));
                 } else {
                     return Err(err);
                 }
@@ -348,12 +329,82 @@ pub fn changed_files(root: &Path, base: Option<&str>) -> Result<Vec<String>, Str
         }
     }
 
-    if let Ok(untracked) = run_git(&["ls-files", "--others", "--exclude-standard"]) {
+    if let Ok(untracked) = run_git(root, &["ls-files", "--others", "--exclude-standard"]) {
         paths.extend(parse_name_only(&untracked));
     }
     paths.sort();
     paths.dedup();
     Ok(paths)
+}
+
+fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["-c", "core.quotePath=false"])
+        .args(args)
+        .output()
+        .map_err(|e| format!("failed to run git: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("git {} failed with status {}", args.join(" "), out.status)
+        } else {
+            err
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn comparison_revision(root: &Path, base: Option<&str>) -> String {
+    let Some(base) = base else {
+        return "HEAD".to_string();
+    };
+    match run_git(root, &["merge-base", base, "HEAD"]) {
+        Ok(merge_base) if !merge_base.trim().is_empty() => merge_base.trim().to_string(),
+        _ => base.to_string(),
+    }
+}
+
+pub fn previous_contents(root: &Path, base: Option<&str>, paths: &[String]) -> HashMap<String, String> {
+    let revision = comparison_revision(root, base);
+    let requests: String = paths.iter().map(|p| format!("{revision}:./{p}\n")).collect();
+    let output = batch_cat_file(root, requests).unwrap_or_default();
+
+    let mut found = HashMap::new();
+    let mut rest = output.as_slice();
+    for path in paths {
+        let Some(eol) = rest.iter().position(|&b| b == b'\n') else { break };
+        let header = String::from_utf8_lossy(&rest[..eol]).into_owned();
+        rest = &rest[eol + 1..];
+        let mut fields = header.rsplit(' ');
+        let Some(size) = fields.next().and_then(|s| s.parse::<usize>().ok()).filter(|&n| n < rest.len()) else {
+            continue;
+        };
+        if fields.next() == Some("blob")
+            && let Ok(text) = std::str::from_utf8(&rest[..size])
+        {
+            found.insert(path.clone(), text.to_string());
+        }
+        rest = &rest[size + 1..];
+    }
+    found
+}
+
+fn batch_cat_file(root: &Path, requests: String) -> std::io::Result<Vec<u8>> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let writer = std::thread::spawn(move || stdin.write_all(requests.as_bytes()));
+    let output = child.wait_with_output()?;
+    let _ = writer.join();
+    Ok(output.stdout)
 }
 
 fn parse_name_only(stdout: &str) -> Vec<String> {

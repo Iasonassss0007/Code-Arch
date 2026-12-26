@@ -1,5 +1,6 @@
 //! Import cycle detection and `.codearch.toml` architecture boundary checks.
 
+use crate::cache::BrokenImport;
 use crate::freshness::Freshness;
 use crate::query::{ImportMap, LookupOutcome};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -311,6 +312,38 @@ pub fn answer_cycles(
         text.push_str(&format!("... and {} more ({total} total)\n", total - cycles.len()));
     }
     LookupOutcome { freshness: fresh, text, json, miss, not_in_index: false }
+}
+
+pub fn answer_broken_imports(
+    broken: &[BrokenImport],
+    analyzed: &BTreeSet<String>,
+    target: Option<&str>,
+    limit: Option<usize>,
+    fresh: Freshness,
+) -> LookupOutcome {
+    let matching: Vec<&BrokenImport> = broken.iter().filter(|b| target.is_none_or(|t| b.file == t)).collect();
+    let total = matching.len();
+    let shown = &matching[..limit.unwrap_or(total).min(total)];
+    let mut payload = serde_json::json!({
+        "broken": shown,
+        "count": total,
+        "freshness": fresh.to_json(),
+    });
+    if let Some(t) = target {
+        payload["file"] = serde_json::json!(t);
+    }
+    let mut text: String = shown.iter().map(|b| format!("{}:{}  {}\n", b.file, b.line, b.specifier)).collect();
+    if shown.len() < total {
+        payload["truncated"] = serde_json::json!(true);
+        text.push_str(&format!("... and {} more ({total} total)\n", total - shown.len()));
+    }
+    let not_in_index = target.is_some_and(|t| !analyzed.contains(t));
+    let miss = (total == 0).then(|| match target {
+        Some(t) if not_in_index => format!("'{t}' is not in the index"),
+        Some(t) => format!("no broken imports in '{t}'"),
+        None => "no broken imports found".to_string(),
+    });
+    LookupOutcome { freshness: fresh, text, json: payload.to_string(), miss, not_in_index }
 }
 
 /// Glob matcher for forward-slash repo-relative paths.

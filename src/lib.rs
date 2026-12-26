@@ -7,6 +7,7 @@ pub mod check;
 pub mod cluster;
 pub mod confidence;
 pub mod contract;
+pub mod deleted;
 pub mod flows;
 pub mod freshness;
 pub mod git;
