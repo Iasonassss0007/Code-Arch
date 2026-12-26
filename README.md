@@ -26,6 +26,7 @@ claude mcp add codearch -- npx -y @iasonas/codearch mcp
 - **What breaks if I change this?** — finds affected files, routes, and tests from paths or `git diff` (`impact`)
 - **Are there circular imports?** — finds import cycles across the repo or for one file (`cycles`)
 - **Did I break any layer rules?** — checks import boundaries and cycle limits from `.codearch.toml` (`check`)
+- **Did I leave any imports dangling?** — lists first-party imports that point at missing files (`broken_imports`)
 
 ## Results
 

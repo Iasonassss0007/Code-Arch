@@ -1330,7 +1330,7 @@ fn help_lists_non_empty_descriptions_for_every_subcommand() {
     let out = codearch(&["--help".into()]);
     assert_eq!(out.status.code(), Some(0));
     let text = String::from_utf8(out.stdout).expect("help utf8");
-    for sub in ["importers", "deps", "callers", "impact", "cycles", "check", "mcp", "setup", "agents"] {
+    for sub in ["importers", "deps", "callers", "impact", "cycles", "check", "broken-imports", "mcp", "setup", "agents"] {
         let line = text
             .lines()
             .find(|l| l.trim_start().starts_with(sub) && l.trim_start()[sub.len()..].starts_with(' '))
@@ -1539,4 +1539,221 @@ fn rust_axum_actix_routes_and_pub_use_barrel_importers() {
         assert_eq!(val["matches"].as_array().expect("matches").len(), 1, "rust {view}: {val}");
         assert_eq!(json_callers(&val), expected, "rust {view} callers: {val}");
     }
+}
+
+fn git(root: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["-c", "user.email=test@example.com", "-c", "user.name=Test"])
+        .args(args)
+        .status()
+        .expect("run git");
+    assert!(status.success(), "git {args:?} failed");
+}
+
+fn commit_all(root: &Path) {
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "initial"]);
+}
+
+fn json_of(out: &Output) -> serde_json::Value {
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("json: {e}; stdout: {}; stderr: {}", String::from_utf8_lossy(&out.stdout), stderr_text(out)))
+}
+
+fn paths_at(value: &serde_json::Value, key: &str) -> Vec<String> {
+    value[key]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing {key} in {value}"))
+        .iter()
+        .map(|item| item["path"].as_str().expect("path").to_string())
+        .collect()
+}
+
+#[test]
+fn impact_reports_importers_of_deleted_files_in_every_language() {
+    let scratch = Scratch::new("deleted");
+    let root = &scratch.path;
+    write_file(&root.join("web/util.ts"), "export const hot = 1;\n");
+    write_file(&root.join("web/a.ts"), "import { hot } from './util';\nexport const a = hot;\n");
+    write_file(&root.join("web/a.test.ts"), "import { a } from './a';\nexport const check = a;\n");
+    write_file(&root.join("web/util.test.ts"), "import { hot } from './util';\nexport const check = hot;\n");
+    write_file(&root.join("helper.py"), "def run():\n    return 1\n");
+    write_file(&root.join("job.py"), "import helper\n\nhelper.run()\n");
+    write_file(&root.join("pkg/__init__.py"), "");
+    write_file(&root.join("pkg/member.py"), "VALUE = 1\n");
+    write_file(&root.join("use_member.py"), "from pkg import member\n\nprint(member.VALUE)\n");
+    write_file(&root.join("go.mod"), "module example.com/app\n\ngo 1.22\n");
+    write_file(&root.join("store/store.go"), "package store\n\nfunc Open() int { return 1 }\n");
+    write_file(&root.join("main.go"), "package main\n\nimport \"example.com/app/store\"\n\nfunc main() { store.Open() }\n");
+    commit_all(root);
+    index(root);
+
+    for gone in ["web/util.ts", "web/util.test.ts", "helper.py", "pkg/member.py", "store/store.go"] {
+        std::fs::remove_file(root.join(gone)).expect("remove");
+    }
+
+    let val = json_of(&query(root, &["impact", "--diff", "--refresh", "--json"]));
+    assert_eq!(paths_at(&val, "affected_source"), ["job.py", "main.go", "use_member.py", "web/a.ts"], "{val}");
+    assert_eq!(paths_at(&val, "affected_tests"), ["web/a.test.ts"], "a deleted test cannot be run: {val}");
+
+    let explicit = json_of(&query(root, &["impact", "web/util.ts", "--refresh", "--json"]));
+    assert_eq!(paths_at(&explicit, "affected_source"), ["web/a.ts"], "{explicit}");
+
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "delete"]);
+    let based = json_of(&query(root, &["impact", "--base", "HEAD~1", "--refresh", "--json"]));
+    assert_eq!(paths_at(&based, "affected_source"), ["job.py", "main.go", "use_member.py", "web/a.ts"], "{based}");
+}
+
+#[test]
+fn impact_reports_importers_left_on_the_old_name_after_a_rename() {
+    let scratch = Scratch::new("renamed");
+    let root = &scratch.path;
+    write_file(&root.join("src/util.ts"), "export const hot = 1;\nexport const cold = 'a long enough line to be detected as a rename';\n");
+    write_file(&root.join("src/a.ts"), "import { hot } from './util';\nexport const a = hot;\n");
+    commit_all(root);
+    index(root);
+    git(root, &["mv", "src/util.ts", "src/helpers.ts"]);
+
+    let val = json_of(&query(root, &["impact", "--diff", "--refresh", "--json"]));
+    let changed = val["changed"].as_array().expect("changed");
+    assert!(["src/helpers.ts", "src/util.ts"].iter().all(|p| changed.contains(&serde_json::json!(p))), "{val}");
+    assert_eq!(paths_at(&val, "affected_source"), ["src/a.ts"], "{val}");
+}
+
+#[test]
+fn impact_reports_frontend_callers_of_a_deleted_route_file() {
+    let scratch = copy_fixture("xlang");
+    let root = &scratch.path;
+    commit_all(root);
+    index(root);
+    std::fs::remove_file(root.join("backend/server.py")).expect("remove");
+
+    let val = json_of(&query(root, &["impact", "--diff", "--refresh", "--json"]));
+    assert!(paths_at(&val, "affected_source").contains(&"frontend/api.ts".to_string()), "{val}");
+    assert_eq!(val["affected_routes"][0]["view"], "users", "{val}");
+}
+
+#[test]
+fn impact_refuses_to_call_an_unrecoverable_path_safe() {
+    let scratch = Scratch::new("unknown-path");
+    let root = &scratch.path;
+    write_file(&root.join("src/a.ts"), "export const a = 1;\n");
+    commit_all(root);
+    index(root);
+
+    let out = query(root, &["impact", "src/never-existed.ts", "--refresh", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_text(&out));
+    let val = json_of(&out);
+    assert_eq!(val["not_analyzed"], serde_json::json!(["src/never-existed.ts"]));
+    assert_eq!(val["in_index"], false);
+}
+
+#[test]
+fn impact_diff_works_when_the_repo_argument_is_a_subdirectory_of_the_git_root() {
+    let scratch = Scratch::new("subdir");
+    let web = scratch.path.join("packages/web");
+    write_file(&web.join("util.ts"), "export const hot = 1;\n");
+    write_file(&web.join("a.ts"), "import { hot } from './util';\nexport const a = hot;\n");
+    commit_all(&scratch.path);
+    index(&web);
+    write_file(&web.join("util.ts"), "export const hot = 22;\n");
+
+    let val = json_of(&query(&web, &["impact", "--diff", "--refresh", "--json"]));
+    assert_eq!(paths_at(&val, "affected_source"), ["a.ts"], "{val}");
+}
+
+#[test]
+fn callers_path_survives_git_bash_path_rewriting() {
+    let scratch = copy_fixture("xlang");
+    index(&scratch.path);
+    let shell = Scratch::new("msys-root");
+    write_file(&shell.path.join("usr/bin/msys-2.0.dll"), "");
+    let rewritten = format!("{}/api/users", shell.path.to_string_lossy().replace('\\', "/"));
+
+    let val = json_of(&query(&scratch.path, &["callers", "--path", &rewritten, "--json"]));
+    assert_eq!(val["path"], "api/users", "{val}");
+    assert!(json_callers(&val).iter().any(|c| c == "frontend/api.ts"), "{val}");
+}
+
+#[test]
+fn broken_imports_lists_dangling_imports_and_sets_the_exit_code() {
+    let scratch = Scratch::new("broken");
+    let root = &scratch.path;
+    write_file(&root.join("src/util.ts"), "export const x = 1;\n");
+    write_file(&root.join("src/a.ts"), "import fs from 'fs';\nimport { x } from './util';\nexport const a = [fs, x];\n");
+    write_file(&root.join("src/b.ts"), "export { x } from './util';\n");
+    write_file(&root.join("src/view.vue"), "<template />\n<script>\nimport { x } from './util';\n</script>\n");
+    write_file(&root.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
+    write_file(&root.join("src/lib.rs"), "pub mod store;\n");
+    write_file(&root.join("src/store.rs"), "pub fn open() {}\n");
+    write_file(&root.join("proj/__init__.py"), "");
+    write_file(&root.join("proj/urls.py"), "from django.urls import include, path\nurlpatterns = [path('x/', include('thirdparty.urls'))]\n");
+
+    let clean = query(root, &["broken-imports", "--refresh", "--json"]);
+    assert_eq!(clean.status.code(), Some(0), "{}", stderr_text(&clean));
+    assert_eq!(json_of(&clean)["count"], 0);
+
+    std::fs::remove_file(root.join("src/util.ts")).expect("remove");
+    std::fs::remove_file(root.join("src/store.rs")).expect("remove");
+    let out = query(root, &["broken-imports", "--refresh", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_text(&out));
+    let val = json_of(&out);
+    assert_eq!(val["count"], 4);
+    assert_eq!(
+        val["broken"],
+        serde_json::json!([
+            {"file": "src/a.ts", "line": 2, "specifier": "./util"},
+            {"file": "src/b.ts", "line": 1, "specifier": "./util"},
+            {"file": "src/lib.rs", "line": 1, "specifier": "mod store"},
+            {"file": "src/view.vue", "line": 3, "specifier": "./util"},
+        ])
+    );
+
+    let text = query(root, &["broken-imports", "src/a.ts"]);
+    assert_eq!(text.stdout, b"src/a.ts:2  ./util\n");
+    let capped = json_of(&query(root, &["broken-imports", "--limit", "1", "--json"]));
+    assert_eq!((capped["count"].as_u64(), capped["truncated"].as_bool()), (Some(4), Some(true)));
+    assert_eq!(capped["broken"].as_array().map(Vec::len), Some(1));
+    let unknown = query(root, &["broken-imports", "src/nope.ts", "--json"]);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert_eq!(json_of(&unknown)["in_index"], false);
+}
+
+#[test]
+fn broken_imports_covers_base_url_and_lowercase_alias_paths() {
+    let scratch = Scratch::new("broken-baseurl");
+    let root = &scratch.path;
+    write_file(&root.join(".gitignore"), "web/src/app/generated/\n");
+    git(root, &["init", "-q"]);
+    write_file(
+        &root.join("web/tsconfig.json"),
+        "{\"compilerOptions\": {\"baseUrl\": \"./\", \"paths\": {\"shared/*\": [\"src/shared/*\"], \"types\": [\"node_modules/types\"]}}}",
+    );
+    write_file(&root.join("package.json"), "{\"name\": \"root\", \"workspaces\": [\"web\"]}");
+    write_file(&root.join("web/package.json"), "{\"name\": \"web\"}");
+    write_file(&root.join("web/src/app/toast.ts"), "export const toast = 1;\n");
+    write_file(&root.join("web/src/app/generated/api.ts"), "export const api = 1;\n");
+    write_file(&root.join("web/src/shared/fmt.ts"), "export const fmt = 1;\n");
+    write_file(&root.join("web/src/shared/keep.ts"), "export const keep = 1;\n");
+    write_file(
+        &root.join("web/src/app/main.ts"),
+        "import { toast } from 'src/app/toast';\nimport { fmt } from 'shared/fmt';\nimport { map } from 'rxjs/operators';\nimport { api } from 'src/app/generated/api';\nimport data from 'src/app/data.json';\nimport t from 'types';\nexport const all = [toast, fmt, map, api, data, t];\n",
+    );
+    let clean = json_of(&query(root, &["broken-imports", "--refresh", "--json"]));
+    assert_eq!(clean["count"], 0, "{clean}");
+
+    std::fs::remove_file(root.join("web/src/app/toast.ts")).expect("remove");
+    std::fs::remove_file(root.join("web/src/shared/fmt.ts")).expect("remove");
+    let val = json_of(&query(root, &["broken-imports", "--refresh", "--json"]));
+    assert_eq!(
+        val["broken"],
+        serde_json::json!([
+            {"file": "web/src/app/main.ts", "line": 1, "specifier": "src/app/toast"},
+            {"file": "web/src/app/main.ts", "line": 2, "specifier": "shared/fmt"},
+        ])
+    );
 }

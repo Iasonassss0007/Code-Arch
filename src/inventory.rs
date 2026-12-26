@@ -341,7 +341,7 @@ fn count_class(stats: &mut ExcludeStats, class: FileClass) {
     }
 }
 
-fn classify(rel: &str, text: &str) -> FileClass {
+pub(crate) fn classify(rel: &str, text: &str) -> FileClass {
     if rel.ends_with(".d.ts") {
         FileClass::Vendored
     } else if is_generated_excluded(rel, text) {

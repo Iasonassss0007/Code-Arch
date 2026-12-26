@@ -1,6 +1,6 @@
 ---
 name: codearch
-description: Static code-graph lookups for TS/JS/Vue/Svelte, Python, Go, and Rust repos — file/symbol importers (barrel-aware), deps, backend-to-frontend route callers (Django/Flask/FastAPI/Express/Hono/Fastify/Next.js/NestJS/Go/Rust), blast radius / affected tests, import cycles, and .codearch.toml boundary checks.
+description: Static code-graph lookups for TS/JS/Vue/Svelte, Python, Go, and Rust repos — file/symbol importers (barrel-aware), deps, backend-to-frontend route callers (Django/Flask/FastAPI/Express/Hono/Fastify/Next.js/NestJS/Go/Rust), blast radius / affected tests, import cycles, broken imports, and .codearch.toml boundary checks.
 ---
 
 # codearch
@@ -12,6 +12,7 @@ Prefer MCP tools when connected (auto-indexes outside the repo; always returns J
 - `impact(paths?, base?, depth?, limit?, tests_only?)` — affected source, tests, and routes (defaults to `git diff`)
 - `cycles(path?, include_types?, limit?)` — circular import chains globally or involving a file (excludes TS type-only imports by default)
 - `check(config?, include_types?, limit?)` — verify `.codearch.toml` boundary deny rules and `max_cycles`
+- `broken_imports(path?, limit?)` — first-party imports that point at missing files; run after moving, renaming, or deleting files
 
 CLI fallback (`codearch <subcommand> --refresh --json`; add `--limit N` to bound output):
 - `codearch importers <file> [--symbol <Name>] [--depth 1] [--limit N] --refresh --json`
@@ -20,5 +21,6 @@ CLI fallback (`codearch <subcommand> --refresh --json`; add `--limit N` to bound
 - `codearch impact [files... | --diff [--base main]] [--tests-only] [--limit N] --refresh --json`
 - `codearch cycles [file] [--include-types] [--limit N] --refresh --json`
 - `codearch check [--config .codearch.toml] [--include-types] [--limit N] --refresh --json`
+- `codearch broken-imports [file] [--limit N] --refresh --json` (exit 1 when any are found)
 
 Use grep instead for literal text, in-file symbol usages, or languages outside TS/JS/Vue/Svelte/Python/Go/Rust.

@@ -21,12 +21,13 @@ pub fn block(has_routes: bool) -> String {
         START,
         "## Code lookups (codearch)",
         "",
-        "Prefer `codearch` MCP tools (`importers`, `deps`, `route_callers`, `impact`, `cycles`, `check`; auto-refreshes via `codearch mcp`). CLI fallback (add `--refresh --json`, `--limit N` to cap output):",
+        "Prefer `codearch` MCP tools (`importers`, `deps`, `route_callers`, `impact`, `cycles`, `check`, `broken_imports`; auto-refreshes via `codearch mcp`). CLI fallback (add `--refresh --json`, `--limit N` to cap output):",
         "",
         "- `codearch importers <file> [--symbol <Name>] [--depth N] [--limit N] [--json]`",
         "- `codearch deps <file> [--limit N] [--json]`",
         "- `codearch impact [files... | --diff] [--tests-only] [--limit N] [--json]`",
         "- `codearch cycles [file] [--limit N] [--json]` / `codearch check [--config .codearch.toml] [--json]`",
+        "- `codearch broken-imports [file] [--json]` after moving or deleting files",
     ];
     if has_routes {
         lines.push(
