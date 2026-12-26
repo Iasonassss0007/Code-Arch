@@ -2,7 +2,7 @@
 //! (net/http incl. Go 1.22 method patterns, Gin, Echo, Chi, Fiber).
 
 use crate::parse::{
-    FileParse, Route, RouterMount, normalize_http_method, normalize_url, route_segments, route_shape,
+    FileParse, OpenPrefix, Route, RouterMount, is_open_route, normalize_http_method, normalize_url, prefix_shape, routes_for,
 };
 use crate::types::{RawRef, Symbol, SymbolKind};
 use std::collections::{HashMap, HashSet};
@@ -159,7 +159,7 @@ fn record_group_assignment(node: Node, src: &str, group_prefixes: &mut HashMap<S
         .and_then(|recv| group_prefixes.get(recv))
         .cloned()
         .unwrap_or_default();
-    segs.extend(route_segments(&raw));
+    segs.extend(prefix_shape(&raw));
     if !segs.is_empty() {
         group_prefixes.insert(var.to_string(), segs);
     }
@@ -255,11 +255,12 @@ fn visit(
             if let Some(mount) = go_router_mount(node, src, scope_prefix, group_prefixes) {
                 out.router_mounts.push(mount);
             }
-            if let Some(route) = go_route_from_call(node, src, scope_prefix, group_prefixes) {
-                if let Some(u) = normalize_url(&format!("/{}", route.segments.join("/"))) {
+            out.open_prefixes.extend(go_handled_prefix(node, src, scope_prefix, group_prefixes));
+            if let Some(routes) = go_routes_from_call(node, src, scope_prefix, group_prefixes) {
+                if let Some(u) = normalize_url(&format!("/{}", routes[0].segments.join("/"))) {
                     out.urls.push(u);
                 }
-                out.routes.push(route);
+                out.routes.extend(routes);
             }
         }
         _ => {}
@@ -286,7 +287,7 @@ fn chi_route_scope<'a>(call: Node<'a>, src: &str) -> Option<(Vec<String>, Node<'
     if last.kind() != "func_literal" {
         return None;
     }
-    Some((route_segments(&raw), last))
+    Some((prefix_shape(&raw), last))
 }
 
 fn go_router_mount(
@@ -305,18 +306,38 @@ fn go_router_mount(
         return None;
     }
     let raw = go_string_value(args[0], src)?;
-    let mut segments = scope_prefix.to_vec();
-    if let Some(recv) = func.child_by_field_name("operand").and_then(|o| node_text(o, src))
-        && let Some(gp) = group_prefixes.get(recv)
-    {
-        segments.extend(gp.iter().cloned());
-    }
-    segments.extend(route_segments(&raw));
-    if segments.is_empty() {
+    let recv = func.child_by_field_name("operand").and_then(|o| node_text(o, src)).unwrap_or("");
+    let mut prefix = full_prefix(recv, scope_prefix, group_prefixes);
+    prefix.extend(prefix_shape(&raw));
+    if prefix.is_empty() {
         return None;
     }
     let target = go_mount_target(args[1], src)?;
-    Some(RouterMount { segments, target, prefix_const: None })
+    Some(RouterMount { prefix, target, external: false, prefix_const: None })
+}
+
+fn full_prefix(recv: &str, scope_prefix: &[String], group_prefixes: &HashMap<String, Vec<String>>) -> Vec<String> {
+    scope_prefix.iter().chain(group_prefixes.get(recv).into_iter().flatten()).cloned().collect()
+}
+
+fn go_handled_prefix(call: Node, src: &str, scope_prefix: &[String], group_prefixes: &HashMap<String, Vec<String>>) -> Option<OpenPrefix> {
+    let mut current = call;
+    let mut is_handled = false;
+    loop {
+        let func = current.child_by_field_name("function").filter(|f| f.kind() == "selector_expression")?;
+        let method = func.child_by_field_name("field").and_then(|f| node_text(f, src))?;
+        let operand = func.child_by_field_name("operand")?;
+        if method == "PathPrefix" && is_handled {
+            let mut prefix = full_prefix(node_text(operand, src)?, scope_prefix, group_prefixes);
+            prefix.extend(prefix_shape(&go_string_value(*call_args(current).first()?, src)?));
+            return (!prefix.is_empty()).then_some(OpenPrefix { prefix, external: true });
+        }
+        is_handled |= matches!(method, "Handler" | "HandlerFunc");
+        if !is_handled || operand.kind() != "call_expression" {
+            return None;
+        }
+        current = operand;
+    }
 }
 
 fn go_mount_target(arg: Node, src: &str) -> Option<String> {
@@ -365,12 +386,12 @@ fn go_handler_name(arg: Node, src: &str) -> Option<String> {
     }
 }
 
-fn go_route_from_call(
+fn go_routes_from_call(
     call: Node,
     src: &str,
     scope_prefix: &[String],
     group_prefixes: &HashMap<String, Vec<String>>,
-) -> Option<Route> {
+) -> Option<Vec<Route>> {
     let func = call.child_by_field_name("function").filter(|f| f.kind() == "selector_expression")?;
     let method_name = func.child_by_field_name("field").and_then(|f| node_text(f, src))?;
     let recv_text = func.child_by_field_name("operand").and_then(|o| node_text(o, src)).unwrap_or("");
@@ -400,22 +421,18 @@ fn go_route_from_call(
         return None;
     };
 
-    let mut segments = scope_prefix.to_vec();
-    let mut shape = scope_prefix.to_vec();
-    if let Some(gp) = group_prefixes.get(recv_text) {
-        segments.extend(gp.iter().cloned());
-        shape.extend(gp.iter().cloned());
-    }
-    segments.extend(route_segments(pattern));
-    shape.extend(route_shape(pattern));
+    let prefix = full_prefix(recv_text, scope_prefix, group_prefixes);
+    let last = *args.last()?;
+    let open = is_open_route(pattern) || (matches!(method_name, "HandleFunc" | "Handle") && pattern.len() > 1 && pattern.ends_with('/'));
+    let mut routes = routes_for(&prefix, pattern, "", http_method.clone(), open);
+    let segments = &routes[0].segments;
     if segments.is_empty() && !pattern.starts_with('/') {
         return None;
     }
-
-    let last = *args.last()?;
     let view = go_handler_name(last, src).unwrap_or_else(|| {
         let verb = http_method.as_deref().unwrap_or("ANY");
         format!("{verb} /{}", segments.join("/"))
     });
-    Some(Route { segments, view, method: http_method, shape })
+    routes.iter_mut().for_each(|r| r.view.clone_from(&view));
+    Some(routes)
 }

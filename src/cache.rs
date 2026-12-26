@@ -59,7 +59,7 @@ use std::path::Path;
 /// client files stay `FileClass::Source`, and `called_names` records `Class.method`.
 /// v17: adds Go (`Language::Go`, `go_package`, `go_imports`, `go_selectors`) and
 /// Rust (`Language::Rust`, `mod`/`use`/`pub use` + Axum/Actix/Rocket routes).
-pub const FORMAT: u32 = 18;
+pub const FORMAT: u32 = 21;
 
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StoredFile {
@@ -155,6 +155,23 @@ pub struct BrokenImport {
     pub specifier: String,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct UnmatchedCall {
+    pub file: String,
+    pub line: usize,
+    pub method: Option<String>,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepts: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ApiGaps {
+    pub has_routes: bool,
+    pub unmatched_calls: Vec<UnmatchedCall>,
+    pub unchecked_calls: Vec<UnmatchedCall>,
+}
+
 /// Compact sidecar (`cache/symbols.json`) written beside `manifest.json` so
 /// symbol-level `importers(path, symbol)` queries trace barrel re-exports without
 /// deserializing the full AST cache or changing `imports.md`.
@@ -170,6 +187,8 @@ pub struct SymbolIndex {
     pub type_only_edges: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub broken_imports: Vec<BrokenImport>,
+    #[serde(default)]
+    pub api_gaps: ApiGaps,
 }
 
 impl SymbolIndex {

@@ -1,6 +1,6 @@
 ---
 name: verify-codearch
-description: End-to-end empirical verification of the real compiled codearch binary over MCP stdio JSON-RPC and CLI — Launch, Doctor, Drive (all 7 tools, concurrent clients, mid-session edits, repo cleanliness, AGENTS/CLAUDE merge), Evidence capture, and safe Cleanup.
+description: End-to-end empirical verification of the real compiled codearch binary over MCP stdio JSON-RPC and CLI — Launch, Doctor, Drive (all 8 tools, concurrent clients, mid-session edits, repo cleanliness, AGENTS/CLAUDE merge), Evidence capture, and safe Cleanup.
 ---
 
 # verify-codearch
@@ -20,7 +20,7 @@ Empirically verify `codearch` by driving the compiled release binary the exact w
 
 1. Confirm `codearch --version` matches `version` in `Cargo.toml`.
 2. Send MCP `initialize` (`protocolVersion: "2025-11-25"`, `rootUri: "file://..."`) and verify `serverInfo.name == "codearch"` and `serverInfo.version == Cargo.toml version`.
-3. Send `tools/list` and verify **exactly** 7 tools exist with their expected parameter schemas:
+3. Send `tools/list` and verify **exactly** 8 tools exist with their expected parameter schemas:
    - `importers` (`path`, `symbol`, `depth`, `limit`, `repo`)
    - `deps` (`path`, `limit`, `repo`)
    - `route_callers` (`view`, `path`, `limit`, `repo`)
@@ -28,6 +28,7 @@ Empirically verify `codearch` by driving the compiled release binary the exact w
    - `cycles` (`path`, `include_types`, `limit`, `repo`)
    - `check` (`config`, `include_types`, `limit`, `repo`)
    - `broken_imports` (`path`, `limit`, `repo`)
+   - `api_mismatches` (`limit`, `repo`)
 
 ## Drive
 
@@ -38,7 +39,7 @@ python scripts/verify/mcp_session.py
 ```
 
 Pass `--no-build` if `target/release/codearch` is already compiled. The driver executes:
-- Multi-turn JSON-RPC calls covering all 7 tools (see `features/` for per-tool expectations and gotchas).
+- Multi-turn JSON-RPC calls covering all 8 tools (see `features/` for per-tool expectations and gotchas).
 - Mid-session file creation and tracked-file edit -> verifies `freshness.refreshed == true` and updated callers / `git diff` impact.
 - 3 concurrent `codearch mcp` OS processes hitting the same stale repo + shared external cache -> verifies consistent `fresh` results.
 - Filesystem invariants: no `.codearch/` created inside the repo, `git status --porcelain` stays clean of `.codearch`, cache lives under `CODEARCH_CACHE_DIR`.
@@ -64,4 +65,5 @@ The driver tracks every PID it spawns and terminates **only** its own subprocess
 - `features/cycles.md`
 - `features/check.md`
 - `features/broken_imports.md`
+- `features/api_mismatches.md`
 - `features/setup_agents.md`

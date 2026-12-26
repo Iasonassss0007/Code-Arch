@@ -264,6 +264,7 @@ pub fn route_join_with_imports(inv: &Inventory, parsed: &[FileParse], import_edg
                     }
                     let shape_compatible = if !r.shape.is_empty() && !fc.shape.is_empty() {
                         r_shape_core == fc_shape_core
+                            || (r.open && starts_with_shape(fc_shape_core, r_shape_core))
                             || (r.shape.iter().all(|s| s != "*")
                                 && fc.shape.iter().all(|s| s != "*")
                                 && key.iter().all(|k| fc.segments.iter().any(|s| s == k)))
@@ -326,6 +327,12 @@ pub fn route_join_with_imports(inv: &Inventory, parsed: &[FileParse], import_edg
         .collect();
     out.sort_by(|a, b| (a.view_file, &a.view).cmp(&(b.view_file, &b.view)));
     out
+}
+
+fn starts_with_shape(call: &[String], route: &[String]) -> bool {
+    let fixed = route.iter().rposition(|s| s != "*").map_or(0, |last| last + 1);
+    let route = &route[..fixed];
+    call.len() >= fixed && call.iter().zip(route).all(|(c, r)| r == "*" || c == r)
 }
 
 fn is_sdk_file(rel: &str, parsed: &FileParse, distinct_handlers: usize) -> bool {

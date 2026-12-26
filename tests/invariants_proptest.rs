@@ -209,6 +209,7 @@ proptest! {
                     view: format!("View{i}"),
                     method: None,
                     shape: vec![format!("leaf{i}")],
+                    open: false,
                 }],
                 ..Default::default()
             })
@@ -218,8 +219,9 @@ proptest! {
             let f = from % n;
             let t = to % n;
             parsed[f].includes.push(RouteInclude {
-                segments: vec![format!("inc{f}_{t}")],
+                prefix: vec![format!("inc{f}_{t}")],
                 module: format!("p{t}.urls"),
+                external: false,
             });
         }
 
@@ -642,6 +644,7 @@ proptest! {
                     view: "ItemView".into(),
                     method: None,
                     shape: vec!["api".into(), "items".into()],
+                    open: false,
                 }],
                 ..Default::default()
             },
@@ -1375,7 +1378,7 @@ proptest! {
             default_exports: BTreeMap::new(),
             incoming,
             type_only_edges: BTreeMap::new(),
-            broken_imports: Vec::new(),
+            broken_imports: Vec::new(), api_gaps: Default::default(),
         };
         let target = &files[target_idx % n];
         let sym = names[sym_idx % 3];

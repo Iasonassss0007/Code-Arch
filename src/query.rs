@@ -88,6 +88,10 @@ pub fn parse_imports(markdown: &str) -> ImportMap {
         .collect()
 }
 
+pub fn load_routes(dir: &Path) -> RouteMap {
+    std::fs::read_to_string(dir.join("routes.md")).map(|text| parse_routes(&text)).unwrap_or_default()
+}
+
 pub fn parse_routes(markdown: &str) -> RouteMap {
     let mut out: RouteMap = BTreeMap::new();
     let mut view: Option<String> = None;
@@ -1643,7 +1647,7 @@ mod tests {
             vec![SymbolEdge { from: "src/Page.tsx".into(), imported: "Btn".into(), exported: None }],
         );
 
-        let symbols = SymbolIndex { version: crate::cache::FORMAT, default_exports, incoming, type_only_edges: BTreeMap::new(), broken_imports: Vec::new() };
+        let symbols = SymbolIndex { version: crate::cache::FORMAT, default_exports, incoming, type_only_edges: BTreeMap::new(), broken_imports: Vec::new(), api_gaps: Default::default() };
 
         let hits = symbol_importers(&symbols, "src/auth/token.ts", "signToken", None);
         assert_eq!(

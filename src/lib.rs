@@ -2,6 +2,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod agents;
+pub mod api_gaps;
 pub mod cache;
 pub mod check;
 pub mod cluster;
@@ -219,7 +220,8 @@ pub fn run(opts: &Options) -> Result<RunReport> {
     let semantic_contracts = contract::semantic_join(&inv, &parsed);
     let route_links = contract::route_join_with_imports(&inv, &parsed, &res.edges);
     let (imports, hubs) = import_index_and_hubs(&inv, &profile, &res, opts.map);
-    let symbols = resolve::build_symbol_index(&inv, &parsed, &res);
+    let mut symbols = resolve::build_symbol_index(&inv, &parsed, &res);
+    symbols.api_gaps = api_gaps::find(&inv, &parsed);
 
     let mut report = RunReport {
         files: inv.len(),

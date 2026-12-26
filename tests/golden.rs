@@ -1330,7 +1330,7 @@ fn help_lists_non_empty_descriptions_for_every_subcommand() {
     let out = codearch(&["--help".into()]);
     assert_eq!(out.status.code(), Some(0));
     let text = String::from_utf8(out.stdout).expect("help utf8");
-    for sub in ["importers", "deps", "callers", "impact", "cycles", "check", "broken-imports", "mcp", "setup", "agents"] {
+    for sub in ["importers", "deps", "callers", "impact", "cycles", "check", "broken-imports", "api-mismatches", "mcp", "setup", "agents"] {
         let line = text
             .lines()
             .find(|l| l.trim_start().starts_with(sub) && l.trim_start()[sub.len()..].starts_with(' '))
@@ -1756,4 +1756,273 @@ fn broken_imports_covers_base_url_and_lowercase_alias_paths() {
             {"file": "web/src/app/main.ts", "line": 2, "specifier": "shared/fmt"},
         ])
     );
+}
+
+#[test]
+fn api_mismatches_lists_calls_without_a_route_and_routes_without_a_caller() {
+    let scratch = Scratch::new("api-mismatches");
+    let root = &scratch.path;
+    write_file(
+        &root.join("api/app.py"),
+        "from fastapi import FastAPI\napp = FastAPI()\n\n@app.get('/api/users')\ndef list_users(): ...\n\n@app.get('/api/users/{user_id}')\ndef get_user(user_id): ...\n\n@app.post('/api/orders')\ndef create_order(): ...\n\n@app.get('/api/health')\ndef health(): ...\n\n@app.get('/files/{name:path}')\ndef files(name): ...\n",
+    );
+    write_file(
+        &root.join("web/client.ts"),
+        "const API = import.meta.env.API;\n\
+         export const ok1 = () => fetch('/api/users?page=2');\n\
+         export const ok2 = (id: string) => fetch(`/api/users/${id}`);\n\
+         export const ok3 = () => fetch(`${API}/api/orders`, { method: 'POST' });\n\
+         export const ok4 = () => fetch('/files/a/b/c');\n\
+         export const ok5 = () => axios.get('/users');\n\
+         export const other = () => fetch('https://example.com/api/nope');\n\
+         export const asset = () => fetch('/locales/en.json');\n\
+         export const typo = () => fetch('/api/usrs');\n\
+         export const verb = () => fetch('/api/orders', { method: 'DELETE' });\n\
+         export const unknown = (host: string) => fetch(`${host}/charges/all`);\n\
+         export const local = () => fetch('http://localhost:8000/api/gone');\n\
+         export const known = () => fetch('http://localhost:8000/api/users');\n",
+    );
+    write_file(&root.join("web/Page.vue"), "<template/>\n<script setup lang=\"ts\">\nconst load = () => fetch('/api/reports');\n</script>\n");
+    write_file(&root.join("web/client.test.ts"), "fetch('/api/only-in-test');\n");
+
+    let out = query(root, &["api-mismatches", "--refresh", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_text(&out));
+    let val = json_of(&out);
+    assert_eq!(
+        val["calls_without_route"],
+        serde_json::json!([
+            {"file": "web/Page.vue", "line": 3, "method": "GET", "path": "/api/reports"},
+            {"file": "web/client.ts", "line": 9, "method": "GET", "path": "/api/usrs"},
+            {"file": "web/client.ts", "line": 10, "method": "DELETE", "path": "/api/orders", "accepts": ["POST"]},
+            {"file": "web/client.ts", "line": 12, "method": "GET", "path": "http://localhost:8000/api/gone"},
+        ])
+    );
+    assert_eq!(
+        val["unchecked_calls"],
+        serde_json::json!([{"file": "web/client.ts", "line": 11, "method": "GET", "path": "${host}/charges/all"}])
+    );
+    let uncalled: Vec<&str> = val["routes_without_caller"].as_array().expect("routes").iter().filter_map(|r| r["view"].as_str()).collect();
+    assert_eq!(uncalled, vec!["health"]);
+}
+
+#[test]
+fn api_mismatches_does_not_guess_below_open_ended_routes() {
+    let scratch = Scratch::new("api-open");
+    let root = &scratch.path;
+    write_file(&root.join("proj/__init__.py"), "");
+    write_file(
+        &root.join("proj/urls.py"),
+        "from django.urls import include, path\nfrom rest_framework.routers import DefaultRouter\nfrom proj.views import TaskViewSet, StatusView\nrouter = DefaultRouter()\nrouter.register(r'tasks', TaskViewSet)\nurlpatterns = [path('api/', include(router.urls)), path('api/status/', StatusView.as_view()), path('api/auth/', include('thirdparty.urls'))]\n",
+    );
+    write_file(&root.join("proj/views.py"), "class TaskViewSet: ...\nclass StatusView: ...\n");
+    write_file(
+        &root.join("web/api.ts"),
+        "export const run = () => fetch('/api/tasks/5/run/');\nexport const login = () => fetch('/api/auth/login/');\nexport const status = () => fetch('/api/status/');\nexport const typo = () => fetch('/api/statuss/');\n",
+    );
+    let val = json_of(&query(root, &["api-mismatches", "--refresh", "--json"]));
+    assert_eq!(val["calls_without_route"], serde_json::json!([{"file": "web/api.ts", "line": 4, "method": "GET", "path": "/api/statuss/"}]), "{val}");
+
+    let no_backend = Scratch::new("api-frontend-only");
+    write_file(&no_backend.path.join("a.ts"), "fetch('/api/x/y');\n");
+    let out = query(&no_backend.path, &["api-mismatches", "--refresh"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stderr_text(&out).contains("no backend routes"), "{}", stderr_text(&out));
+}
+
+#[test]
+fn callers_finds_calls_that_start_with_a_base_url_variable() {
+    let scratch = Scratch::new("base-url-callers");
+    let root = &scratch.path;
+    write_file(&root.join("api/app.py"), "from fastapi import FastAPI\napp = FastAPI()\n\n@app.get('/api/users/{user_id}')\ndef get_user(user_id): ...\n\n@app.get('/api/users')\ndef list_users(): ...\n");
+    write_file(&root.join("web/one.ts"), "const API = process.env.API;\nexport const one = (id: string) => fetch(`${API}/api/users/${id}`);\n");
+    write_file(&root.join("web/all.ts"), "const API = process.env.API;\nexport const all = () => fetch(`${API}/api/users`);\n");
+    let one = json_of(&query(root, &["callers", "get_user", "--refresh", "--json"]));
+    let all = json_of(&query(root, &["callers", "list_users", "--json"]));
+    assert!(one.to_string().contains("web/one.ts") && !one.to_string().contains("web/all.ts"), "{one}");
+    assert!(all.to_string().contains("web/all.ts") && !all.to_string().contains("web/one.ts"), "{all}");
+}
+
+#[test]
+fn api_mismatches_follows_mounted_routers_and_static_folders() {
+    let scratch = Scratch::new("api-mounts");
+    let root = &scratch.path;
+    let server = |orders: &str| {
+        format!("import express from 'express';\nimport {{ orders }} from './orders';\nconst app = express();\napp.use('{orders}', orders);\napp.use('/static', express.static('public'));\napp.get('/api/session', (req, res) => res.json({{}}));\n")
+    };
+    write_file(&root.join("server/index.ts"), &server("/api/orders"));
+    write_file(&root.join("server/orders.ts"), "import { Router } from 'express';\nexport const orders = Router();\norders.get('/:id', (req, res) => res.json({}));\norders.post('/', (req, res) => res.json({}));\n");
+    write_file(&root.join("py/main.py"), "from fastapi import FastAPI\napp = FastAPI()\napp.mount('/media', StaticFiles(directory='m'), name='m')\n\n@app.get('/py/ping')\ndef ping(): ...\n");
+    write_file(
+        &root.join("web/api.ts"),
+        "const BASE = import.meta.env.API;\nexport const one = (id: string) => axios.get(`${BASE}/orders/${id}`);\nexport const session = () => fetch(`${BASE}/session`);\nexport const logo = () => fetch('/static/logo/big');\nexport const media = () => fetch('/media/clip/one');\n",
+    );
+    let before = json_of(&query(root, &["api-mismatches", "--refresh", "--json"]));
+    assert_eq!((&before["calls_without_route_count"], &before["unchecked_calls_count"]), (&serde_json::json!(0), &serde_json::json!(0)), "{before}");
+
+    write_file(&root.join("server/index.ts"), &server("/api/purchases"));
+    let after = json_of(&query(root, &["api-mismatches", "--refresh", "--json"]));
+    assert_eq!(after["calls_without_route"], serde_json::json!([{"file": "web/api.ts", "line": 2, "method": "GET", "path": "${BASE}/orders/${id}"}]), "{after}");
+}
+
+fn api_report(name: &str, files: &[(&str, &str)]) -> (serde_json::Value, Vec<String>, Vec<String>) {
+    let scratch = Scratch::new(&format!("api-{name}"));
+    for (path, text) in files {
+        write_file(&scratch.path.join(path), text);
+    }
+    let val = json_of(&query(&scratch.path, &["api-mismatches", "--refresh", "--json"]));
+    let calls = |list: &str| {
+        let list = val[list].as_array().unwrap_or_else(|| panic!("{name}: {val}"));
+        list.iter().map(|c| format!("{} {}", c["method"].as_str().unwrap_or("ANY"), c["path"].as_str().unwrap_or_default())).collect::<Vec<_>>()
+    };
+    let (unmatched, unchecked) = (calls("calls_without_route"), calls("unchecked_calls"));
+    (val, unmatched, unchecked)
+}
+
+fn own_strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
+type ApiCase<'a> = (&'a str, String, String, &'a [&'a str], &'a [&'a str]);
+
+const EXPRESS: &str = "import express from 'express';\nconst app = express();\napp.get('/api/me', (q, r) => r.json({}));\n";
+const TYPO: &str = "export const typo = () => fetch('/api/typo');\n";
+
+#[test]
+fn api_mismatches_reads_prefixes_and_routes_with_parameters() {
+    let member_call = "export const a = (o) => fetch(`/orgs/${o}/members/list`);\nexport const typo = (o) => fetch(`/orgs/${o}/members/typo`);\n";
+    let backends: &[(&str, &[(&str, &str)])] = &[
+        ("express", &[
+            ("s/i.ts", "import express from 'express';\nimport { members } from './m';\nconst app = express();\napp.use('/orgs/:orgId/members', members);\n"),
+            ("s/m.ts", "import { Router } from 'express';\nexport const members = Router();\nmembers.get('/list', (q, r) => r.json({}));\n"),
+        ]),
+        ("nest", &[("s/c.ts", "import { Controller, Get } from '@nestjs/common';\n@Controller('orgs/:orgId/members')\nexport class M { @Get('list') list() { return []; } }\n")]),
+        ("fastapi", &[("p/main.py", "from fastapi import FastAPI, APIRouter\napp = FastAPI()\nr = APIRouter(prefix='/orgs/{org_id}/members')\n@r.get('/list')\ndef listing(): ...\napp.include_router(r)\n")]),
+        ("django", &[
+            ("p/__init__.py", ""),
+            ("p/urls.py", "from django.urls import path, include\nurlpatterns = [path('orgs/<int:org>/', include('p.sub'))]\n"),
+            ("p/sub.py", "from django.urls import path\nfrom .views import listing\nurlpatterns = [path('members/list', listing)]\n"),
+            ("p/views.py", "def listing(r): ...\n"),
+        ]),
+        ("gin", &[
+            ("go.mod", "module e.com/a\n\ngo 1.22\n"),
+            ("main.go", "package main\nimport \"github.com/gin-gonic/gin\"\nfunc list(c *gin.Context) {}\nfunc main() { r := gin.Default(); g := r.Group(\"/orgs/:org/members\"); g.GET(\"/list\", list) }\n"),
+        ]),
+        ("axum", &[
+            ("Cargo.toml", "[package]\nname = \"d\"\nversion = \"0.1.0\"\n"),
+            ("src/main.rs", "use axum::{Router, routing::get};\nasync fn list() {}\nfn main() { let _a: Router = Router::new().nest(\"/orgs/{org}/members\", Router::new().route(\"/list\", get(list))); }\n"),
+        ]),
+    ];
+    for (name, files) in backends {
+        let files: Vec<(&str, &str)> = files.iter().copied().chain([("w/a.ts", member_call)]).collect();
+        let (val, unmatched, _) = api_report(&format!("param-{name}"), &files);
+        assert_eq!(unmatched, ["GET /orgs/${o}/members/typo"], "{name}: {val}");
+        assert_eq!(val["routes_without_caller_count"], 0, "{name}: {val}");
+    }
+
+    let (val, unmatched, _) = api_report(
+        "regex",
+        &[
+            ("p/__init__.py", ""),
+            ("p/views.py", "def user(r): ...\ndef team(r): ...\n"),
+            ("p/urls.py", "from django.urls import re_path\nfrom django.views.static import serve\nfrom .views import user, team\nurlpatterns = [re_path(r'^api/users/(?P<pk>\\d+)/$', user), re_path(r'^api/teams/(?P<slug>[^/]+)/detail/$', team), re_path(r'^api/opt/(?:(?P<n>\\d+)/)?$', user), re_path(r'^media/(?P<path>.*)$', serve)]\n"),
+            ("w/a.ts", "export const a = (o) => fetch(`/api/users/${o}/`);\nexport const b = (o) => fetch(`/api/teams/${o}/detail/`);\nexport const c = () => fetch('/media/clips/one/two');\nexport const d = () => fetch('/api/opt/');\nexport const e = () => fetch('/api/opt/7/');\nexport const f = (o) => fetch(`/api/teams/${o}/`);\n"),
+        ],
+    );
+    assert_eq!(unmatched, ["GET /api/teams/${o}/"], "{val}");
+
+    let (val, unmatched, _) = api_report(
+        "optional",
+        &[
+            ("s/i.ts", "import express from 'express';\nconst app = express();\napp.get('/api/users/:id?', (q, r) => r.json({}));\napp.get('/api/pets{/:id}', (q, r) => r.json({}));\n"),
+            ("app/api/docs/[[...slug]]/route.ts", "export async function GET() { return Response.json({}) }\n"),
+            ("w/a.ts", "export const a = () => fetch('/api/users');\nexport const b = () => fetch('/api/users/7');\nexport const c = () => fetch('/api/pets');\nexport const d = () => fetch('/api/docs');\nexport const e = () => fetch('/api/docs/one/two');\nexport const f = () => fetch('/api/users/7/8');\n"),
+        ],
+    );
+    assert_eq!(unmatched, ["GET /api/users/7/8"], "{val}");
+}
+
+#[test]
+fn api_mismatches_reads_every_way_to_declare_a_route() {
+    let cases: &[(&str, &str, &str)] = &[
+        ("s/i.ts", "app.get('/api/books', asyncHandler(async (q, r) => r.json({})));\n", "/api/books"),
+        ("s/i.ts", "app.route('/api/books').post((q, r) => r.json({})).get((q, r) => r.json({}));\n", "/api/books"),
+        ("s/i.ts", "app.route({ method: 'GET', url: '/api/books', handler: async () => ({}) });\n", "/api/books"),
+        ("s/i.ts", "app.on(['GET', 'PUT'], '/api/books', (c) => c.json({}));\n", "/api/books"),
+        ("s/i.ts", "app.use('/health', (req, res) => res.send('ok'));\n", "/health"),
+        ("server/api/posts.get.ts", "export default defineEventHandler(() => []);\n", "/api/posts"),
+        ("src/routes/api/likes/+server.ts", "export const GET = () => new Response('');\n", "/api/likes"),
+    ];
+    for (i, (file, route, path)) in cases.iter().enumerate() {
+        let server = if *file == "s/i.ts" { format!("{EXPRESS}{route}") } else { EXPRESS.to_string() };
+        let calls = format!("export const a = () => fetch('{path}');\n{TYPO}");
+        let (val, unmatched, unchecked) = api_report(&format!("declare-{i}"), &[(*file, route), ("s/i.ts", &server), ("w/a.ts", &calls)]);
+        assert_eq!((unmatched, unchecked), (vec!["GET /api/typo".to_string()], Vec::new()), "{route}: {val}");
+    }
+
+    let (val, unmatched, _) = api_report(
+        "add-url-rule",
+        &[
+            ("p/app.py", "from flask import Flask\napp = Flask(__name__)\ndef books(): ...\napp.add_url_rule('/api/books', view_func=books, methods=['GET'])\n"),
+            ("w/a.ts", "export const a = () => fetch('/api/books');\nexport const b = () => fetch('/api/books', { method: 'POST' });\n"),
+        ],
+    );
+    assert_eq!(unmatched, ["POST /api/books"], "{val}");
+    let (val, unmatched, _) = api_report(
+        "path-prefix",
+        &[
+            ("go.mod", "module e.com/a\n\ngo 1.22\n"),
+            ("main.go", "package main\nimport (\"net/http\"; \"github.com/gorilla/mux\")\nfunc ping(w http.ResponseWriter, r *http.Request) {}\nfunc main() { r := mux.NewRouter(); r.HandleFunc(\"/api/ping\", ping); r.PathPrefix(\"/static/\").Handler(http.FileServer(http.Dir(\".\"))) }\n"),
+            ("w/a.ts", "export const a = () => fetch('/api/ping');\nexport const b = () => fetch('/static/logo/big');\nexport const c = () => fetch('/statics/logo');\n"),
+        ],
+    );
+    assert_eq!(unmatched, ["GET /statics/logo"], "{val}");
+}
+
+#[test]
+fn api_mismatches_does_not_report_calls_that_another_server_or_router_may_answer() {
+    let own = "export const a = () => fetch('/api/me');\n";
+    let cases: &[ApiCase<'_>] = &[
+        ("external-router", format!("import {{ createAuth }} from 'auth-kit';\n{EXPRESS}app.use('/api', createAuth({{}}));\n"), format!("{own}{TYPO}"), &[], &["GET /api/typo"]),
+        ("external-const", format!("import {{ betterAuth }} from 'auth-kit';\nconst auth = betterAuth({{}});\n{EXPRESS}app.use('/api', auth.handler);\n"), format!("{own}{TYPO}"), &[], &["GET /api/typo"]),
+        ("middleware", format!("import cors from 'cors';\nimport rateLimit from 'express-rate-limit';\nconst limiter = rateLimit({{}});\n{EXPRESS}app.use('/api', cors());\napp.use('/api', limiter);\napp.use('/api', (req, res, next) => next());\n"), format!("{own}{TYPO}"), &["GET /api/typo"], &[]),
+        ("other-port", EXPRESS.to_string(), format!("{own}export const b = () => fetch('http://localhost:11434/v1/generate/text');\n"), &[], &["GET http://localhost:11434/v1/generate/text"]),
+        ("other-host-client", EXPRESS.to_string(), format!("import axios from 'axios';\nconst githubApi = axios.create({{ baseURL: 'https://api.github.com' }});\n{own}export const b = () => githubApi.get('/user/repos');\n"), &[], &[]),
+        ("unknown-client", EXPRESS.to_string(), format!("import {{ billingApi }} from './billing';\n{own}export const b = () => billingApi.get('/invoices/all');\n"), &[], &["GET /invoices/all"]),
+        ("own-client", EXPRESS.to_string(), "import { api } from './api';\nexport const a = () => api.get('/api/me');\nexport const b = () => api.get('/api/typo');\n".to_string(), &["GET /api/typo"], &[]),
+        ("chance-match", format!("{EXPRESS}app.get('/api/customers', (q, r) => r.json({{}}));\napp.get('/:slug', (q, r) => r.json({{}}));\n"), format!("const STRIPE = process.env.STRIPE;\nconst CMS = process.env.CMS;\n{own}export const b = () => fetch(`${{STRIPE}}/customers`, {{ method: 'POST' }});\nexport const c = () => fetch(`${{STRIPE}}/refunds/all`);\nexport const d = () => fetch(`${{CMS}}/health`);\nexport const e = () => fetch(`${{CMS}}/content/posts/latest`);\n"), &[], &["POST ${STRIPE}/customers", "GET ${STRIPE}/refunds/all", "GET ${CMS}/content/posts/latest"]),
+        ("computed-method", format!("{EXPRESS}app.post('/api/items', (q, r) => r.json({{}}));\napp.put('/api/items', (q, r) => r.json({{}}));\n"), format!("{own}export const b = (isNew) => fetch('/api/items', {{ method: isNew ? 'POST' : 'PUT' }});\nexport const c = (method) => fetch('/api/items', {{ method }});\nexport const d = (o) => fetch('/api/items', {{ ...o }});\nexport const e = (o) => fetch('/api/items', {{ ...o, method: 'DELETE' }});\n"), &["DELETE /api/items"], &[]),
+        ("mock-handlers", EXPRESS.to_string(), "import { http, HttpResponse } from 'msw';\nexport const handlers = [http.get('/api/me', () => HttpResponse.json({})), http.get('/api/old/thing', () => HttpResponse.json({}))];\n".to_string(), &[], &[]),
+    ];
+    for (name, server, web, unmatched, unchecked) in cases {
+        let (val, got_unmatched, got_unchecked) = api_report(name, &[("s/i.ts", server), ("w/a.ts", web)]);
+        assert_eq!((got_unmatched.as_slice(), got_unchecked.as_slice()), (own_strings(unmatched).as_slice(), own_strings(unchecked).as_slice()), "{name}: {val}");
+        if *name == "mock-handlers" {
+            assert_eq!(val["routes_without_caller_count"], 1, "{val}");
+        }
+    }
+}
+
+#[test]
+fn routes_md_has_only_served_paths_and_only_their_real_callers() {
+    let (val, unmatched, _) = api_report(
+        "nested-mounts",
+        &[
+            ("s/i.ts", "import express from 'express';\nimport { api } from './api';\nconst app = express();\napp.use('/api', api);\n"),
+            ("s/api.ts", "import { Router } from 'express';\nimport { orders } from './orders';\nexport const api = Router();\napi.use('/orders', orders);\n"),
+            ("s/orders.ts", "import { Router } from 'express';\nexport const orders = Router();\norders.get('/:id/items', (q, r) => r.json({}));\norders.get('/:id/notes', (q, r) => r.json({}));\n"),
+            ("w/a.ts", "export const a = () => fetch('/api/orders/7/items');\nexport const b = () => fetch('/legacy/items');\n"),
+        ],
+    );
+    assert_eq!(unmatched, ["GET /legacy/items"], "{val}");
+    assert_eq!(val["routes_without_caller"], serde_json::json!([{"view": "GET /api/orders/notes", "file": "s/orders.ts", "routes": ["api/orders/*/notes"]}]));
+
+    let scratch = Scratch::new("open-route-callers");
+    let root = &scratch.path;
+    write_file(&root.join("p/__init__.py"), "");
+    write_file(&root.join("p/views.py"), "class UserViewSet: ...\nclass GroupViewSet: ...\n");
+    write_file(&root.join("p/urls.py"), "from rest_framework.routers import DefaultRouter\nfrom .views import UserViewSet, GroupViewSet\nrouter = DefaultRouter()\nrouter.register('users', UserViewSet)\nrouter.register('groups', GroupViewSet)\nurlpatterns = router.urls\n");
+    write_file(&root.join("w/groups.ts"), "export const a = (g) => fetch(`/api/groups/${g}/users/`);\n");
+    write_file(&root.join("w/users.ts"), "export const a = (u) => fetch(`/api/users/${u}/activate/`);\n");
+    let users = json_of(&query(root, &["callers", "UserViewSet", "--refresh", "--json"]));
+    assert_eq!(json_callers(&users), ["w/users.ts"], "{users}");
 }
