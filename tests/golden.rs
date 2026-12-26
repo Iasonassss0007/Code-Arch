@@ -1903,6 +1903,22 @@ fn importers_answers_for_packages_in_every_language() {
 }
 
 #[test]
+fn check_baseline_counts_two_rules_with_the_same_paths() {
+    let scratch = Scratch::new("check-baseline-duplicate-rules");
+    let root = &scratch.path;
+    let rule = |reason: &str| format!("[[deny]]\nfrom = \"ui/**\"\nto = \"db/**\"\nreason = \"{reason}\"\n");
+    write_file(&root.join(".codearch.toml"), &(rule("layers") + &rule("security")));
+    write_file(&root.join("db/p.ts"), "export const p = 1;\n");
+    write_file(&root.join("ui/a.ts"), "import { p } from '../db/p';\nexport const a = p;\n");
+    assert_eq!(query(root, &["check", "--update-baseline", "--refresh"]).status.code(), Some(0));
+    write_file(&root.join("ui/b.ts"), "import { p } from '../db/p';\nexport const b = p;\n");
+    let out = query(root, &["check", "--refresh", "--json"]);
+    let val = json_of(&out);
+    assert_eq!((out.status.code(), val["violations"].as_array().map(Vec::len)), (Some(1), Some(2)), "{val}");
+    assert_eq!(val["baseline"], serde_json::json!({"accepted_violations": 2, "accepted_cycles": 0, "fixed": 0}));
+}
+
+#[test]
 fn check_baseline_accepts_old_problems_and_fails_on_new_ones() {
     let scratch = Scratch::new("check-baseline");
     let root = &scratch.path;
