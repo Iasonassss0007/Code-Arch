@@ -4,7 +4,7 @@ use crate::cache::BrokenImport;
 use crate::freshness::Freshness;
 use crate::query::{ImportMap, LookupOutcome};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DenyRule {
@@ -35,6 +35,30 @@ pub struct CheckReport {
     pub cycles: Vec<Vec<String>>,
     pub max_cycles: Option<usize>,
     pub cycle_limit_exceeded: bool,
+    pub baseline: Option<BaselineSummary>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BaselineSummary {
+    pub accepted_violations: usize,
+    pub accepted_cycles: usize,
+    pub fixed: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptedViolation {
+    pub from: String,
+    pub to: String,
+    pub rule_from: String,
+    pub rule_to: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Baseline {
+    pub violations: BTreeSet<AcceptedViolation>,
+    pub cyclic_imports: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Iterative Tarjan SCC over a forward adjacency map (`from -> [deps]`).
@@ -197,6 +221,58 @@ fn canonicalize_cycle(cycle: &[String]) -> Vec<String> {
     out
 }
 
+fn cycles_from(forward: &ImportMap, file: &str, allowed: &BTreeSet<&str>) -> BTreeSet<Vec<String>> {
+    let mut unique = BTreeSet::new();
+    if let Some(deps) = forward.get(file) {
+        for dep in deps {
+            let d = dep.as_str();
+            if d == file {
+                unique.insert(vec![file.to_string(), file.to_string()]);
+                continue;
+            }
+            if !allowed.contains(d) {
+                continue;
+            }
+            // BFS from `d` back to `file` inside `allowed` to capture each distinct minimal cycle through `file`.
+            let mut parent: BTreeMap<&str, &str> = BTreeMap::new();
+            let mut queue: VecDeque<&str> = VecDeque::new();
+            parent.insert(d, file);
+            queue.push_back(d);
+            'bfs: while let Some(cur) = queue.pop_front() {
+                let Some(nexts) = forward.get(cur) else {
+                    continue;
+                };
+                for nxt in nexts {
+                    let ns = nxt.as_str();
+                    if ns == file {
+                        let mut rev = Vec::new();
+                        let mut walk = cur;
+                        while walk != file {
+                            rev.push(walk.to_string());
+                            match parent.get(walk) {
+                                Some(&p) => walk = p,
+                                None => break,
+                            }
+                        }
+                        rev.reverse();
+                        let mut chain = Vec::with_capacity(rev.len() + 2);
+                        chain.push(file.to_string());
+                        chain.extend(rev);
+                        chain.push(file.to_string());
+                        unique.insert(chain);
+                        break 'bfs;
+                    }
+                    if allowed.contains(ns) && !parent.contains_key(ns) {
+                        parent.insert(ns, cur);
+                        queue.push_back(ns);
+                    }
+                }
+            }
+        }
+    }
+    unique
+}
+
 /// Detect canonical simple import cycles in `forward` (`from -> [deps]`).
 /// When `target` is `Some(path)`, returns only minimal cycles involving `path`.
 pub fn find_cycles(forward: &ImportMap, target: Option<&str>) -> Vec<Vec<String>> {
@@ -208,53 +284,7 @@ pub fn find_cycles(forward: &ImportMap, target: Option<&str>) -> Vec<Vec<String>
             return Vec::new();
         };
         let allowed: BTreeSet<&str> = scc.iter().map(String::as_str).collect();
-        if let Some(deps) = forward.get(file) {
-            for dep in deps {
-                let d = dep.as_str();
-                if d == file {
-                    unique.insert(vec![file.to_string(), file.to_string()]);
-                    continue;
-                }
-                if !allowed.contains(d) {
-                    continue;
-                }
-                // BFS from `d` back to `file` inside `allowed` to capture each distinct minimal cycle through `file`.
-                let mut parent: BTreeMap<&str, &str> = BTreeMap::new();
-                let mut queue: VecDeque<&str> = VecDeque::new();
-                parent.insert(d, file);
-                queue.push_back(d);
-                'bfs: while let Some(cur) = queue.pop_front() {
-                    let Some(nexts) = forward.get(cur) else {
-                        continue;
-                    };
-                    for nxt in nexts {
-                        let ns = nxt.as_str();
-                        if ns == file {
-                            let mut rev = Vec::new();
-                            let mut walk = cur;
-                            while walk != file {
-                                rev.push(walk.to_string());
-                                match parent.get(walk) {
-                                    Some(&p) => walk = p,
-                                    None => break,
-                                }
-                            }
-                            rev.reverse();
-                            let mut chain = Vec::with_capacity(rev.len() + 2);
-                            chain.push(file.to_string());
-                            chain.extend(rev);
-                            chain.push(file.to_string());
-                            unique.insert(chain);
-                            break 'bfs;
-                        }
-                        if allowed.contains(ns) && !parent.contains_key(ns) {
-                            parent.insert(ns, cur);
-                            queue.push_back(ns);
-                        }
-                    }
-                }
-            }
-        }
+        unique.extend(cycles_from(forward, file, &allowed));
     } else {
         for scc in &sccs {
             let allowed: BTreeSet<&str> = scc.iter().map(String::as_str).collect();
@@ -469,7 +499,102 @@ pub fn evaluate_with_cycle_graph(forward: &ImportMap, cycle_graph: &ImportMap, c
         cycles,
         max_cycles: cfg.max_cycles,
         cycle_limit_exceeded,
+        baseline: None,
     }
+}
+
+pub fn baseline_path(repo: &Path, config: Option<&Path>) -> PathBuf {
+    config_path(repo, config).with_extension("baseline.json")
+}
+
+pub fn load_baseline(path: &Path) -> Result<Option<Baseline>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let parsed = serde_json::from_str(text.trim_start_matches('\u{feff}'));
+    parsed.map(Some).map_err(|e| format!("{} is not a valid baseline ({e}); run codearch check --update-baseline to write it again", path.display()))
+}
+
+pub fn save_baseline(path: &Path, report: &CheckReport, cycle_graph: &ImportMap) -> Result<Baseline, String> {
+    let baseline = Baseline {
+        violations: report.violations.iter().map(accepted).collect(),
+        cyclic_imports: if report.max_cycles.is_some() { cyclic_imports(cycle_graph) } else { BTreeMap::new() },
+    };
+    let text = serde_json::to_string_pretty(&baseline).map_err(|e| e.to_string())?;
+    crate::cache::write_atomic(path, &format!("{text}\n")).map_err(|e| format!("{e:#}"))?;
+    Ok(baseline)
+}
+
+fn accepted(v: &BoundaryViolation) -> AcceptedViolation {
+    AcceptedViolation { from: v.from.clone(), to: v.to.clone(), rule_from: v.rule_from.clone(), rule_to: v.rule_to.clone() }
+}
+
+fn cyclic_imports(graph: &ImportMap) -> BTreeMap<String, BTreeSet<String>> {
+    let mut imports = BTreeMap::new();
+    for scc in strongly_connected_cycles(graph) {
+        let members: BTreeSet<&String> = scc.iter().collect();
+        for file in &scc {
+            let inside = graph.get(file).into_iter().flatten().filter(|dep| members.contains(dep));
+            imports.insert(file.clone(), inside.cloned().collect());
+        }
+    }
+    imports
+}
+
+fn new_cycles(graph: &ImportMap, baseline: &Baseline) -> Vec<Vec<String>> {
+    let mut found: BTreeSet<Vec<String>> = BTreeSet::new();
+    let mut covered: BTreeSet<(String, String)> = BTreeSet::new();
+    for scc in strongly_connected_cycles(graph) {
+        let members: BTreeSet<&str> = scc.iter().map(String::as_str).collect();
+        for file in &scc {
+            let is_new = |dep: &String| {
+                members.contains(dep.as_str())
+                    && !baseline.accepts_import(file, dep)
+                    && !covered.contains(&(file.clone(), dep.clone()))
+            };
+            let new_deps: BTreeSet<String> = graph.get(file).into_iter().flatten().filter(|dep| is_new(dep)).cloned().collect();
+            if new_deps.is_empty() {
+                continue;
+            }
+            for cycle in cycles_from(graph, file, &members) {
+                if new_deps.contains(&cycle[1]) {
+                    covered.extend(cycle.windows(2).map(|pair| (pair[0].clone(), pair[1].clone())));
+                    found.insert(canonicalize_cycle(&cycle));
+                }
+            }
+        }
+    }
+    let mut cycles: Vec<Vec<String>> = found.into_iter().collect();
+    cycles.sort_by_key(Vec::len);
+    cycles
+}
+
+impl Baseline {
+    fn accepts_import(&self, from: &str, to: &str) -> bool {
+        self.cyclic_imports.get(from).is_some_and(|deps| deps.contains(to))
+    }
+}
+
+pub fn apply_baseline(mut report: CheckReport, baseline: &Baseline, cycle_graph: &ImportMap) -> CheckReport {
+    let found: BTreeSet<AcceptedViolation> = report.violations.iter().map(accepted).collect();
+    let mut fixed = baseline.violations.difference(&found).count();
+    let violations_before = report.violations.len();
+    report.violations.retain(|v| !baseline.violations.contains(&accepted(v)));
+
+    let is_accepted = |cycle: &&Vec<String>| cycle.windows(2).all(|pair| baseline.accepts_import(&pair[0], &pair[1]));
+    let accepted_cycles = report.cycles.iter().filter(is_accepted).count();
+    if report.max_cycles.is_some() {
+        let current = cyclic_imports(cycle_graph);
+        let still_cyclic = |from: &str, to: &String| current.get(from).is_some_and(|deps| deps.contains(to));
+        fixed += baseline.cyclic_imports.iter().map(|(from, deps)| deps.iter().filter(|to| !still_cyclic(from, to)).count()).sum::<usize>();
+        report.cycles = new_cycles(cycle_graph, baseline);
+    }
+    report.cycle_limit_exceeded &= !report.cycles.is_empty();
+    report.ok = report.violations.is_empty() && !report.cycle_limit_exceeded;
+    report.baseline = Some(BaselineSummary { accepted_violations: violations_before - report.violations.len(), accepted_cycles, fixed });
+    report
 }
 
 pub fn check_text(report: &CheckReport) -> String {
@@ -481,7 +606,7 @@ pub fn check_text_limited(report: &CheckReport, limit: Option<usize>) -> String 
     if !report.violations.is_empty() {
         let total = report.violations.len();
         let shown = limit.map_or(total, |cap| cap.min(total));
-        out.push_str(&format!("Boundary violations ({total}):\n"));
+        out.push_str(&format!("{}oundary violations ({total}):\n", if report.baseline.is_some() { "New b" } else { "B" }));
         for v in &report.violations[..shown] {
             let reason = v.reason.as_deref().map(|r| format!(" — {r}")).unwrap_or_default();
             out.push_str(&format!(
@@ -497,7 +622,10 @@ pub fn check_text_limited(report: &CheckReport, limit: Option<usize>) -> String 
         let total = report.cycles.len();
         let shown = limit.map_or(total, |cap| cap.min(total));
         let max = report.max_cycles.unwrap_or(0);
-        out.push_str(&format!("Import cycles ({total}, max allowed: {max}):\n"));
+        out.push_str(&match report.baseline {
+            Some(b) => format!("New import cycles ({total}, plus {} accepted, max allowed: {max}):\n", b.accepted_cycles),
+            None => format!("Import cycles ({total}, max allowed: {max}):\n"),
+        });
         for c in &report.cycles[..shown] {
             out.push_str(&format!("  {}\n", c.join(" -> ")));
         }
@@ -507,10 +635,18 @@ pub fn check_text_limited(report: &CheckReport, limit: Option<usize>) -> String 
     }
     if report.ok {
         let cyc_note = match report.max_cycles {
+            Some(_) if report.baseline.is_some_and(|b| b.accepted_cycles > 0) => format!(", {} new cycle(s)", report.cycles.len()),
             Some(max) => format!(", {} cycle(s) <= max {max}", report.cycles.len()),
             None => String::new(),
         };
-        out.push_str(&format!("ok (0 boundary violations{cyc_note})\n"));
+        let new = if report.baseline.is_some() { "new " } else { "" };
+        out.push_str(&format!("ok (0 {new}boundary violations{cyc_note})\n"));
+    }
+    if let Some(b) = report.baseline {
+        out.push_str(&format!("baseline accepts {} violation(s) and {} cycle(s)\n", b.accepted_violations, b.accepted_cycles));
+        if b.fixed > 0 {
+            out.push_str(&format!("{} baseline entries are fixed; run codearch check --update-baseline to remove them\n", b.fixed));
+        }
     }
     out
 }
@@ -542,6 +678,13 @@ pub fn check_json_limited(report: &CheckReport, limit: Option<usize>, fresh: &Fr
         "violations": violations,
         "freshness": fresh.to_json(),
     });
+    if let Some(b) = report.baseline {
+        payload["baseline"] = serde_json::json!({
+            "accepted_violations": b.accepted_violations,
+            "accepted_cycles": b.accepted_cycles,
+            "fixed": b.fixed,
+        });
+    }
     let mut c_truncated = false;
     if let Some(max) = report.max_cycles {
         let total_c = report.cycles.len();
@@ -563,11 +706,13 @@ pub fn check_json_limited(report: &CheckReport, limit: Option<usize>, fresh: &Fr
     payload.to_string()
 }
 
+fn config_path(repo: &Path, explicit: Option<&Path>) -> PathBuf {
+    explicit.map_or_else(|| repo.join(".codearch.toml"), PathBuf::from)
+}
+
 /// Load `.codearch.toml` from `path` (or `<repo>/.codearch.toml` when `explicit` is `None`).
 pub fn load_config(repo: &Path, explicit: Option<&Path>) -> Result<CheckConfig, String> {
-    let path = explicit
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| repo.join(".codearch.toml"));
+    let path = config_path(repo, explicit);
     let text = std::fs::read_to_string(&path).map_err(|_| {
         format!(
             "no config file at {}; create .codearch.toml with `max_cycles = 0` and/or `[[deny]]` (`from = \"src/ui/**\"`, `to = \"src/db/**\"`), or pass --config <path>",

@@ -205,6 +205,10 @@ fn resolve_with_wait(repo: &Path, dir: &Path, allow_rebuild: bool, max_wait: std
 }
 
 impl Freshness {
+    pub fn is_fresh(&self) -> bool {
+        self.state == State::Fresh
+    }
+
     pub fn is_stale(&self) -> bool {
         self.state == State::Stale
     }

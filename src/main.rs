@@ -135,6 +135,8 @@ enum Commands {
         config: Option<PathBuf>,
         #[arg(long, help = "Include TypeScript import/export type-only edges when checking max_cycles")]
         include_types: bool,
+        #[arg(long, help = "Accept all current violations and cycles, so that later runs fail only on new ones")]
+        update_baseline: bool,
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help = "Maximum violations/cycles to print")]
         limit: Option<u64>,
         #[arg(long)]
@@ -502,7 +504,7 @@ fn run_command(command: &Commands) -> i32 {
                 *json,
             )
         }
-        Commands::Check { config, include_types, limit, json, refresh, repo, codearch_dir } => {
+        Commands::Check { config, include_types, update_baseline, limit, json, refresh, repo, codearch_dir } => {
             let (repo, dir) = repo_and_dir(repo, codearch_dir);
             let cfg = match codearch::check::load_config(&repo, config.as_deref()) {
                 Ok(c) => c,
@@ -511,7 +513,12 @@ fn run_command(command: &Commands) -> i32 {
                     return 2;
                 }
             };
-            let fresh = codearch::freshness::resolve(&repo, &dir, *refresh);
+            let fresh = codearch::freshness::resolve(&repo, &dir, *refresh || *update_baseline);
+            if *update_baseline && !fresh.is_fresh() {
+                eprintln!("baseline not written, because the index could not be refreshed");
+                eprintln!("{}", fresh.summary_line());
+                return 2;
+            }
             let text = match query::index_text(&dir, "imports.md", &repo.display().to_string()) {
                 Ok(t) => t,
                 Err(e) => {
@@ -529,6 +536,23 @@ fn run_command(command: &Commands) -> i32 {
                 forward.clone()
             };
             let report = codearch::check::evaluate_with_cycle_graph(&forward, &cycle_graph, &cfg);
+            let baseline_path = codearch::check::baseline_path(&repo, config.as_deref());
+            let baseline = if *update_baseline {
+                codearch::check::save_baseline(&baseline_path, &report, &cycle_graph).map(Some)
+            } else {
+                codearch::check::load_baseline(&baseline_path)
+            };
+            let report = match baseline {
+                Ok(Some(baseline)) => codearch::check::apply_baseline(report, &baseline, &cycle_graph),
+                Ok(None) => report,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            };
+            if *update_baseline {
+                eprintln!("wrote {}", baseline_path.display());
+            }
             let cap = limit.map(|l| l as usize);
             if *json {
                 println!("{}", codearch::check::check_json_limited(&report, cap, &fresh));
