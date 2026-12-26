@@ -482,6 +482,7 @@ impl Server {
             Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.trim()),
             _ => return tool_error(id, "broken_imports 'path' must be a non-empty string"),
         };
+        let base = args.get("base").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
         let limit = match parse_positive_usize(args.get("limit"), "broken_imports 'limit'") {
             Ok(v) => v,
             Err(msg) => return tool_error(id, &msg),
@@ -496,10 +497,14 @@ impl Server {
             Ok(s) => s,
             Err(e) => return tool_error(id, &missing_index_error(&e, &fresh)),
         };
+        let broken = match crate::deleted::broken_imports(&repo, &dir, base, &symbols.broken_imports) {
+            Ok(broken) => broken,
+            Err(e) => return tool_error(id, &e),
+        };
         let analyzed = query::analyzed_paths(&dir);
         reply_outcome(
             id,
-            crate::check::answer_broken_imports(&symbols.broken_imports, &analyzed, target.as_deref(), limit, fresh),
+            crate::check::answer_broken_imports(&broken, &analyzed, target.as_deref(), limit, fresh),
         )
     }
 
@@ -652,6 +657,7 @@ fn tools_list() -> serde_json::Value {
                     "type": "object",
                     "properties": {
                         "path": {"type": "string", "description": "Only imports written in this file."},
+                        "base": {"type": "string", "description": "Git ref; also finds imports of Python modules deleted since then (default: the last commit)."},
                         "limit": limit_prop,
                         "repo": repo_prop
                     }

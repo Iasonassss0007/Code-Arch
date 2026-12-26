@@ -30,7 +30,7 @@ EXPECTED_TOOLS: dict[str, set[str]] = {
     "impact": {"paths", "base", "depth", "limit", "tests_only", "repo"},
     "cycles": {"path", "include_types", "limit", "repo"},
     "check": {"config", "include_types", "limit", "repo"},
-    "broken_imports": {"path", "limit", "repo"},
+    "broken_imports": {"path", "base", "limit", "repo"},
     "api_mismatches": {"limit", "repo"},
 }
 

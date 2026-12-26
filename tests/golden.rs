@@ -1958,3 +1958,47 @@ fn check_baseline_accepts_old_problems_and_fails_on_new_ones() {
     assert_eq!(code, Some(2));
     assert!(stderr.contains("not a valid baseline"), "{stderr}");
 }
+
+#[test]
+fn broken_imports_finds_deleted_python_modules() {
+    let scratch = Scratch::new("deleted-python");
+    let root = &scratch.path;
+    write_file(&root.join("helper.py"), "def run(): ...\n");
+    write_file(&root.join("job.py"), "import os\nimport requests\nimport helper\n");
+    write_file(&root.join("tools/near.py"), "X = 1\n");
+    write_file(&root.join("tools/run.py"), "from near import X\n");
+    write_file(&root.join("pkg/__init__.py"), "def kept(): ...\n");
+    write_file(&root.join("pkg/member.py"), "VALUE = 1\n");
+    write_file(&root.join("pkg/kept.py"), "VALUE = 1\n");
+    write_file(&root.join("pkg/inside.py"), "from . import member\n");
+    write_file(&root.join("use_member.py"), "from pkg import (\n    member,\n)\nfrom pkg import kept\n");
+    write_file(&root.join("moved.py"), "X = 1\n");
+    write_file(&root.join("use_moved.py"), "import moved\n");
+    write_file(&root.join("space/__init__.py"), "");
+    write_file(&root.join("space/part.py"), "X = 1\n");
+    write_file(&root.join("use_space.py"), "import space\nfrom space import part\n");
+    commit_all(root);
+    let broken = |extra: &[&str]| {
+        let out = query(root, &[&["broken-imports", "--refresh", "--json"], extra].concat());
+        (out.status.code(), json_of(&out)["broken"].clone())
+    };
+    assert_eq!(broken(&[]), (Some(0), serde_json::json!([])));
+
+    for gone in ["helper.py", "tools/near.py", "pkg/member.py", "pkg/kept.py", "moved.py", "space/__init__.py"] {
+        std::fs::remove_file(root.join(gone)).expect("remove");
+    }
+    write_file(&root.join("moved/__init__.py"), "X = 1\n");
+    let expected = serde_json::json!([
+        {"file": "job.py", "line": 3, "specifier": "helper"},
+        {"file": "pkg/inside.py", "line": 1, "specifier": ".member"},
+        {"file": "tools/run.py", "line": 1, "specifier": "near"},
+        {"file": "use_member.py", "line": 1, "specifier": "pkg.member"},
+    ]);
+    assert_eq!(broken(&[]), (Some(1), expected.clone()));
+    assert_eq!(broken(&["job.py"]).1, serde_json::json!([expected[0]]));
+
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "delete"]);
+    assert_eq!(broken(&["--base", "HEAD~1"]), (Some(1), expected));
+    assert_eq!(query(root, &["broken-imports", "--base", "nope"]).status.code(), Some(2));
+}
