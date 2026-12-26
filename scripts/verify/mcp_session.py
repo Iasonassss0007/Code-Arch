@@ -298,6 +298,9 @@ def main() -> int:
             "/api/v1/utils/test-email/", "/api/v1/utils/health-check/", "/api/v1/private/users/"
         ], gaps
 
+        package_users, err = client.call_tool("importers", {"path": "fastapi", "depth": 1})
+        assert not err and "backend/app/main.py" in [x["path"] for x in package_users["importers"]], package_users
+
         # (g) Mid-session edit -> stale -> auto-refresh + impact via git diff!
         new_consumer = fx_repo / "frontend" / "src" / "components" / "Items" / "ExtraReader.tsx"
         new_consumer.write_text(

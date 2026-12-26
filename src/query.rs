@@ -1,6 +1,7 @@
 //! Query interface: parses `.codearch/imports.md` and `.codearch/routes.md`,
 //! executes lookups, and formats unified text/JSON answers for CLI and MCP.
 
+use crate::cache::SymbolIndex;
 use crate::deleted::DeletedLinks;
 use crate::freshness::{self, Freshness};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -185,7 +186,7 @@ pub fn importers(index: &ImportMap, target: &str, max_depth: Option<usize>) -> V
 /// re-export chains (and alias renames) across TS/JS and Python without pulling
 /// in unrelated importers of intermediate barrels.
 pub fn symbol_importers(
-    symbols: &crate::cache::SymbolIndex,
+    symbols: &SymbolIndex,
     target: &str,
     symbol: &str,
     max_depth: Option<usize>,
@@ -783,9 +784,47 @@ pub fn answer_importers_limited(
     LookupOutcome { freshness: fresh, text, json, miss, not_in_index }
 }
 
+pub fn package_as_target(symbols: &SymbolIndex, raw: &str) -> Option<(String, Vec<String>)> {
+    let raw = raw.trim();
+    let is_below = |path: &str, separators: &[char]| path.strip_prefix(raw).is_some_and(|rest| rest.starts_with(separators));
+    for name in [raw.to_string(), raw.replace('-', "_")] {
+        let subpackages = symbols.packages.iter().filter(|(path, _)| !raw.starts_with('@') && is_below(path, &['/']));
+        let files: BTreeSet<&String> = symbols.packages.get(&name).into_iter().chain(subpackages.map(|(_, files)| files)).flatten().collect();
+        if !files.is_empty() {
+            return Some((name, files.into_iter().cloned().collect()));
+        }
+    }
+    if !symbols.package_paths.iter().any(|path| path == raw || is_below(path, &['/', '.'])) {
+        return None;
+    }
+    let names = [crate::resolve::package_name(raw), raw.split('.').next().unwrap_or(raw).to_string()];
+    names.into_iter().find_map(|name| symbols.packages.get(&name).map(|files| (name.clone(), files.clone())))
+}
+
+pub fn symbol_needs_a_file(package: &str) -> String {
+    format!("'{package}' is a package, and symbols can only be traced in files of this repository; leave out the symbol to list its importers")
+}
+
+pub fn answer_package_importers(
+    index: &ImportMap,
+    package: (String, Vec<String>),
+    depth: Option<usize>,
+    limit: Option<usize>,
+    fresh: Freshness,
+) -> LookupOutcome {
+    let (name, files) = package;
+    let mut index = index.clone();
+    index.insert(name.clone(), files);
+    answer_importers_limited(&index, &BTreeSet::new(), &name, depth, limit, fresh)
+}
+
+pub fn is_indexed(index: &ImportMap, analyzed: &BTreeSet<String>, target: &str) -> bool {
+    analyzed.contains(target) || path_in_index(index, target)
+}
+
 pub struct SymbolImportersInput<'a> {
     pub index: &'a ImportMap,
-    pub symbols: &'a crate::cache::SymbolIndex,
+    pub symbols: &'a SymbolIndex,
     pub analyzed: &'a BTreeSet<String>,
     pub target: &'a str,
     pub symbol: &'a str,
@@ -1278,7 +1317,7 @@ pub fn run_file_lookup(
         return Ok(answer_deps_limited(&index, None, &analyzed, &target, opts.limit, fresh));
     }
     if let Some(symbol) = opts.symbol {
-        let symbols = crate::cache::SymbolIndex::load(dir).ok_or_else(|| {
+        let symbols = SymbolIndex::load(dir).ok_or_else(|| {
             (
                 format!(
                     "no symbol index under {}; pass --refresh or run codearch {} first",
@@ -1288,6 +1327,11 @@ pub fn run_file_lookup(
                 Some(fresh.summary_line()),
             )
         })?;
+        if !is_indexed(&index, &analyzed, &target)
+            && let Some((name, _)) = package_as_target(&symbols, file)
+        {
+            return Err((symbol_needs_a_file(&name), Some(fresh.summary_line())));
+        }
         return Ok(answer_symbol_importers(
             &SymbolImportersInput {
                 index: &index,
@@ -1300,6 +1344,11 @@ pub fn run_file_lookup(
             },
             fresh,
         ));
+    }
+    if !is_indexed(&index, &analyzed, &target)
+        && let Some(package) = SymbolIndex::load(dir).and_then(|s| package_as_target(&s, file))
+    {
+        return Ok(answer_package_importers(&index, package, opts.depth, opts.limit, fresh));
     }
     Ok(answer_importers_limited(&index, &analyzed, &target, opts.depth, opts.limit, fresh))
 }
@@ -1647,7 +1696,7 @@ mod tests {
             vec![SymbolEdge { from: "src/Page.tsx".into(), imported: "Btn".into(), exported: None }],
         );
 
-        let symbols = SymbolIndex { version: crate::cache::FORMAT, default_exports, incoming, type_only_edges: BTreeMap::new(), broken_imports: Vec::new(), api_gaps: Default::default() };
+        let symbols = SymbolIndex { version: crate::cache::FORMAT, default_exports, incoming, type_only_edges: BTreeMap::new(), broken_imports: Vec::new(), api_gaps: Default::default(), packages: Default::default(), package_paths: Default::default() };
 
         let hits = symbol_importers(&symbols, "src/auth/token.ts", "signToken", None);
         assert_eq!(

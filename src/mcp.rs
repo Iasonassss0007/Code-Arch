@@ -272,6 +272,11 @@ impl Server {
                 Ok(s) => s,
                 Err(e) => return tool_error(id, &missing_index_error(&e, &fresh)),
             };
+            if !query::is_indexed(&loaded.reverse, &loaded.analyzed, &target)
+                && let Some((name, _)) = query::package_as_target(&symbols, path)
+            {
+                return tool_error(id, &query::symbol_needs_a_file(&name));
+            }
             query::answer_symbol_importers(
                 &query::SymbolImportersInput {
                     index: &loaded.reverse,
@@ -284,6 +289,10 @@ impl Server {
                 },
                 fresh,
             )
+        } else if !query::is_indexed(&loaded.reverse, &loaded.analyzed, &target)
+            && let Some(package) = self.load_symbols(&dir, &repo).ok().and_then(|s| query::package_as_target(&s, path))
+        {
+            query::answer_package_importers(&loaded.reverse, package, depth, limit, fresh)
         } else {
             query::answer_importers_limited(&loaded.reverse, &loaded.analyzed, &target, depth, limit, fresh)
         };
@@ -543,11 +552,11 @@ fn tools_list() -> serde_json::Value {
         "tools": [
             {
                 "name": "importers",
-                "description": "Direct (depth 1) and transitive (depth 2+) importers of a file or exported symbol (barrel-aware).",
+                "description": "Direct (depth 1) and transitive (depth 2+) importers of a file or exported symbol (barrel-aware), or of a third-party package.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "path": file_prop,
+                        "path": {"type": "string", "description": "Repo-relative file path, or a package name such as lodash."},
                         "symbol": {"type": "string", "description": "Exported symbol name (follows re-exports and aliases)."},
                         "depth": {"type": "integer", "minimum": 1, "description": "Max hop depth."},
                         "limit": limit_prop,

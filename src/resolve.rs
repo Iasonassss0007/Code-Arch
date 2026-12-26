@@ -6,7 +6,7 @@ use crate::parse::{DJANGO_INCLUDE_MARKER, FileParse, Route};
 use crate::profile::{self, PathMappings, WorkspacePackage};
 use crate::types::FileId;
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 /// Fast FNV-1a hasher for internal path-key lookup tables (no cryptographic DoS needed).
@@ -757,7 +757,31 @@ pub fn build_symbol_index(inv: &Inventory, parsed: &[FileParse], res: &Resolutio
         type_only_edges,
         broken_imports: broken_imports(inv, parsed, res),
         api_gaps: Default::default(),
+        packages: package_importers(inv, res),
+        package_paths: package_paths(parsed, res),
     }
+}
+
+fn package_importers(inv: &Inventory, res: &Resolution) -> BTreeMap<String, Vec<String>> {
+    let mut packages: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (id, names) in res.file_externals.iter().enumerate() {
+        for name in names {
+            packages.entry(name.clone()).or_default().push(inv.get(id).rel.clone());
+        }
+    }
+    packages.values_mut().for_each(|files| files.sort());
+    packages
+}
+
+fn package_paths(parsed: &[FileParse], res: &Resolution) -> BTreeSet<String> {
+    let mut paths = BTreeSet::new();
+    for p in parsed {
+        let Some(names) = res.file_externals.get(p.file).filter(|names| !names.is_empty()) else { continue };
+        let is_below_package = |spec: &str| names.iter().any(|name| *name == package_name(spec) || spec.split('.').next() == Some(name));
+        let specs = p.refs.iter().chain(&p.py_members).map(|r| r.specifier.as_str());
+        paths.extend(specs.filter(|spec| spec.contains(['/', '.', ':']) && is_below_package(spec)).map(str::to_string));
+    }
+    paths
 }
 
 fn broken_imports(inv: &Inventory, parsed: &[FileParse], res: &Resolution) -> Vec<crate::cache::BrokenImport> {
@@ -1689,7 +1713,7 @@ fn looks_like_package(spec: &str) -> bool {
     !head.is_empty() && head.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.' | '_'))
 }
 
-fn package_name(spec: &str) -> String {
+pub fn package_name(spec: &str) -> String {
     let spec = ["node:", "npm:", "jsr:"].iter().find_map(|p| spec.strip_prefix(p)).unwrap_or(spec);
     let mut parts = spec.split('/');
     let first = parts.next().unwrap_or("");

@@ -1864,6 +1864,44 @@ fn api_mismatches_follows_mounted_routers_and_static_folders() {
     assert_eq!(after["calls_without_route"], serde_json::json!([{"file": "web/api.ts", "line": 2, "method": "GET", "path": "${BASE}/orders/${id}"}]), "{after}");
 }
 
+#[test]
+fn importers_answers_for_packages_in_every_language() {
+    let scratch = Scratch::new("package-importers");
+    let root = &scratch.path;
+    write_file(&root.join("web/dates.ts"), "import { format } from 'date-fns';\nimport get from 'lodash/get';\nimport { x } from '@acme/kit/button';\nimport fs from 'node:fs';\nexport const d = [format, get, x, fs];\n");
+    write_file(&root.join("web/page.ts"), "import { d } from './dates';\nexport const p = d;\n");
+    write_file(&root.join("py/app.py"), "import yaml\nfrom sqlalchemy.orm import Session\n");
+    write_file(&root.join("go/go.mod"), "module example.com/demo\n\ngo 1.22\n");
+    write_file(&root.join("go/main.go"), "package main\n\nimport \"github.com/gin-gonic/gin\"\n\nfunc main() { gin.Default() }\n");
+    write_file(&root.join("go/api/api.go"), "package api\n\nimport \"github.com/gin-gonic/gin/binding\"\n\nvar X = binding.JSON\n");
+    write_file(&root.join("rs/Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
+    write_file(&root.join("rs/src/lib.rs"), "use serde_json::Value;\npub fn f(_: Value) {}\n");
+    query(root, &["importers", "web/page.ts", "--refresh"]);
+    let users = |name: &str, depth: &str| paths_at(&json_of(&query(root, &["importers", name, "--depth", depth, "--json"])), "importers");
+    for (name, path) in [
+        ("lodash", "web/dates.ts"),
+        ("lodash/get", "web/dates.ts"),
+        ("@acme/kit", "web/dates.ts"),
+        ("node:fs", "web/dates.ts"),
+        ("yaml", "py/app.py"),
+        ("sqlalchemy.orm", "py/app.py"),
+        ("github.com/gin-gonic/gin/binding", "go/api/api.go"),
+        ("serde-json", "rs/src/lib.rs"),
+    ] {
+        assert_eq!(users(name, "1"), vec![path], "{name}");
+    }
+    assert_eq!(users("date-fns", "2"), vec!["web/dates.ts", "web/page.ts"]);
+    assert_eq!(users("github.com/gin-gonic/gin", "1"), vec!["go/api/api.go", "go/main.go"]);
+    for wrong_path in ["lodash.get", "lodash/nope", "lodash.ts", "yaml.py", "yaml.config.ts", "github.com/gin-gonic/gin/render"] {
+        assert_eq!(query(root, &["importers", wrong_path]).status.code(), Some(1), "{wrong_path}");
+    }
+    let symbol = query(root, &["importers", "date-fns", "--symbol", "format"]);
+    assert_eq!(symbol.status.code(), Some(2));
+    assert!(stderr_text(&symbol).contains("is a package"), "{}", stderr_text(&symbol));
+    let unknown = query(root, &["importers", "left-pad", "--json"]);
+    assert_eq!((unknown.status.code(), &json_of(&unknown)["in_index"]), (Some(1), &serde_json::json!(false)));
+}
+
 fn api_report(name: &str, files: &[(&str, &str)]) -> (serde_json::Value, Vec<String>, Vec<String>) {
     let scratch = Scratch::new(&format!("api-{name}"));
     for (path, text) in files {
