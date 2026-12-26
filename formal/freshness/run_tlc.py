@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run TLC on `formal/freshness/Freshness.tla` with a pinned `tla2tools.jar`.
 
-Downloads `tla2tools.jar` v1.8.0 to an isolated cache dir on first run (verifying SHA-256),
+Downloads `tla2tools.jar` v1.7.4 to an isolated cache dir on first run (verifying SHA-256),
 runs the real design spec (must PASS), and with `--verify-bugs` confirms the deliberately
 broken variants (`SwapPublishOrder`, `SkipLock`, and `StaleStealWhileActive`) FAIL with
 expected invariant violations.
@@ -19,10 +19,10 @@ import sys
 import tempfile
 import urllib.request
 
-TLA_VERSION = "1.8.0"
+TLA_VERSION = "1.7.4"
 TLA_URL = f"https://github.com/tlaplus/tlaplus/releases/download/v{TLA_VERSION}/tla2tools.jar"
-# Pinned SHA-256 of official tla2tools.jar v1.8.0 release artifact.
-TLA_SHA256 = "9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1"
+# Pinned SHA-256 of official tla2tools.jar v1.7.4 release artifact.
+TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 
 FORMAL_DIR = pathlib.Path(__file__).resolve().parent
 
