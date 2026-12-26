@@ -59,7 +59,7 @@ use std::path::Path;
 /// client files stay `FileClass::Source`, and `called_names` records `Class.method`.
 /// v17: adds Go (`Language::Go`, `go_package`, `go_imports`, `go_selectors`) and
 /// Rust (`Language::Rust`, `mod`/`use`/`pub use` + Axum/Actix/Rocket routes).
-pub const FORMAT: u32 = 20;
+pub const FORMAT: u32 = 21;
 
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StoredFile {

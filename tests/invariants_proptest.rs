@@ -219,8 +219,9 @@ proptest! {
             let f = from % n;
             let t = to % n;
             parsed[f].includes.push(RouteInclude {
-                segments: vec![format!("inc{f}_{t}")],
+                prefix: vec![format!("inc{f}_{t}")],
                 module: format!("p{t}.urls"),
+                external: false,
             });
         }
 
