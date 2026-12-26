@@ -42,7 +42,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// List direct and transitive importers of a file or exported symbol (barrel-aware)
+    /// List direct and transitive importers of a file, exported symbol (barrel-aware), or third-party package
     Importers {
         file: String,
         #[arg(long, help = "Trace only importers of this exported symbol (follows barrels and aliases)")]

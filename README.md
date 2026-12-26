@@ -21,6 +21,7 @@ claude mcp add codearch -- npx -y @iasonas/codearch mcp
 ## What your agent can ask
 
 - **Who imports this file or symbol?** — traces direct, transitive, and re-exported barrel imports (`importers`)
+- **Who uses this package?** — lists every file that imports `lodash`, `yaml` or `serde_json`, before you upgrade or remove it (`importers`)
 - **What does this file depend on?** — lists first-party files it imports (`deps`)
 - **Which frontend files call this backend route?** — connects Django, Flask, FastAPI, Express, Hono, Fastify, Next.js, NestJS, Go (`net/http`, Gin, Echo, Chi, Fiber), and Rust (Axum, Actix-web, Rocket) routes to frontend callers (`route_callers`)
 - **What breaks if I change this?** — finds affected files, routes, and tests from paths or `git diff` (`impact`)

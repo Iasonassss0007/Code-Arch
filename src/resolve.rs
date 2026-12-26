@@ -757,7 +757,19 @@ pub fn build_symbol_index(inv: &Inventory, parsed: &[FileParse], res: &Resolutio
         type_only_edges,
         broken_imports: broken_imports(inv, parsed, res),
         api_gaps: Default::default(),
+        packages: package_importers(inv, res),
     }
+}
+
+fn package_importers(inv: &Inventory, res: &Resolution) -> BTreeMap<String, Vec<String>> {
+    let mut packages: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (id, names) in res.file_externals.iter().enumerate() {
+        for name in names {
+            packages.entry(name.clone()).or_default().push(inv.get(id).rel.clone());
+        }
+    }
+    packages.values_mut().for_each(|files| files.sort());
+    packages
 }
 
 fn broken_imports(inv: &Inventory, parsed: &[FileParse], res: &Resolution) -> Vec<crate::cache::BrokenImport> {
@@ -1721,7 +1733,7 @@ fn looks_like_package(spec: &str) -> bool {
     !head.is_empty() && head.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.' | '_'))
 }
 
-fn package_name(spec: &str) -> String {
+pub fn package_name(spec: &str) -> String {
     let spec = ["node:", "npm:", "jsr:"].iter().find_map(|p| spec.strip_prefix(p)).unwrap_or(spec);
     let mut parts = spec.split('/');
     let first = parts.next().unwrap_or("");
