@@ -467,6 +467,11 @@ impl Server {
             loaded.forward.as_ref().clone()
         };
         let report = crate::check::evaluate_with_cycle_graph(&loaded.forward, &cycle_graph, &cfg);
+        let report = match crate::check::load_baseline(&crate::check::baseline_path(&repo, config_path.as_deref())) {
+            Ok(Some(baseline)) => crate::check::apply_baseline(report, &baseline, &cycle_graph),
+            Ok(None) => report,
+            Err(e) => return tool_error(id, &e),
+        };
         let json = crate::check::check_json_limited(&report, limit, &fresh);
         result_reply(id, serde_json::json!({"content": [{"type": "text", "text": json}]}))
     }
@@ -629,7 +634,7 @@ fn tools_list() -> serde_json::Value {
             },
             {
                 "name": "check",
-                "description": "Verify .codearch.toml boundary deny rules and max_cycles.",
+                "description": "Verify .codearch.toml boundary deny rules and max_cycles. Reports only new problems if a baseline exists.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

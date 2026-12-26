@@ -1896,3 +1896,65 @@ fn importers_answers_for_packages_in_every_language() {
     let unknown = query(root, &["importers", "left-pad", "--json"]);
     assert_eq!((unknown.status.code(), &json_of(&unknown)["in_index"]), (Some(1), &serde_json::json!(false)));
 }
+
+#[test]
+fn check_baseline_accepts_old_problems_and_fails_on_new_ones() {
+    let scratch = Scratch::new("check-baseline");
+    let root = &scratch.path;
+    let baseline = root.join(".codearch.baseline.json");
+    let check = |extra: &[&str]| {
+        let out = query(root, &[&["check", "--refresh", "--json"], extra].concat());
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), stderr_text(&out))
+    };
+    let checked = || {
+        let (code, stdout, _) = check(&[]);
+        (code, serde_json::from_str::<serde_json::Value>(&stdout).expect("json"))
+    };
+    write_file(&root.join(".codearch.toml"), "max_cycles = 0\n\n[[deny]]\nfrom = \"ui/**\"\nto = \"db/**\"\n");
+    write_file(&root.join("db/pool.ts"), "export const pool = 1;\n");
+    write_file(&root.join("ui/old.ts"), "import { pool } from '../db/pool';\nexport const old = pool;\n");
+    write_file(&root.join("lib/a.ts"), "import { b } from './b';\nexport const a = b;\n");
+    write_file(&root.join("lib/b.ts"), "import { a } from './a';\nexport const b = a;\n");
+    write_file(&root.join("lib/c.ts"), "export const c = 1;\n");
+    assert_eq!(check(&[]).0, Some(1));
+    assert!(!baseline.exists());
+
+    assert_eq!(check(&["--update-baseline"]).0, Some(0));
+    let (code, val) = checked();
+    assert_eq!((code, &val["ok"]), (Some(0), &serde_json::json!(true)));
+    assert_eq!(val["baseline"], serde_json::json!({"accepted_violations": 1, "accepted_cycles": 1, "fixed": 0}));
+
+    write_file(&root.join("ui/new.ts"), "import { pool } from '../db/pool';\nexport const fresh = pool;\n");
+    let (code, val) = checked();
+    assert_eq!((code, val["violations"].as_array().map(Vec::len)), (Some(1), Some(1)), "{val}");
+    assert_eq!(val["violations"][0]["from"], "ui/new.ts");
+    assert_eq!(val["cycle_limit_exceeded"], false);
+    std::fs::remove_file(root.join("ui/new.ts")).unwrap();
+
+    write_file(&root.join("lib/b.ts"), "import { c } from './c';\nexport const b = c;\n");
+    write_file(&root.join("lib/c.ts"), "import { a } from './a';\nexport const c = a;\n");
+    let (code, val) = checked();
+    assert_eq!((code, &val["cycles"]), (Some(1), &serde_json::json!([["lib/a.ts", "lib/b.ts", "lib/c.ts", "lib/a.ts"]])), "{val}");
+
+    write_file(&root.join("lib/c.ts"), "export const c = 1;\n");
+    write_file(&root.join("ui/old.ts"), "export const old = 1;\n");
+    let (code, val) = checked();
+    assert_eq!((code, &val["baseline"]["fixed"]), (Some(0), &serde_json::json!(3)), "{val}");
+
+    write_file(&root.join("lib/a.ts"), "import { b } from './b';\nimport { c } from './c';\nexport const a = [b, c];\n");
+    write_file(&root.join("lib/b.ts"), "import { a } from './a';\nimport { c } from './c';\nexport const b = [a, c];\n");
+    write_file(&root.join("lib/c.ts"), "import { a } from './a';\nexport const c = a;\n");
+    assert_eq!(check(&["--update-baseline"]).0, Some(0));
+    write_file(&root.join("lib/b.ts"), "import { c } from './c';\nexport const b = c;\n");
+    write_file(&root.join("lib/a.ts"), "import { b } from './b';\nexport const a = b;\n");
+    let (code, val) = checked();
+    assert_eq!((code, &val["cycles"]), (Some(0), &serde_json::json!([])), "removing imports must not fail: {val}");
+    write_file(&root.join("lib/c.ts"), "import { a } from './a';\nimport { b } from './b';\nexport const c = [a, b];\n");
+    let (code, val) = checked();
+    assert_eq!((code, &val["cycles"]), (Some(1), &serde_json::json!([["lib/b.ts", "lib/c.ts", "lib/b.ts"]])), "{val}");
+
+    write_file(&baseline, "{\"violations\": 3}");
+    let (code, _, stderr) = check(&[]);
+    assert_eq!(code, Some(2));
+    assert!(stderr.contains("not a valid baseline"), "{stderr}");
+}

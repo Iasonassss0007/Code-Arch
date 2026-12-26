@@ -328,6 +328,16 @@ def main() -> int:
         chk_res, err = client.call_tool("check", {"repo": str(cyc_repo)})
         assert not err and chk_res["ok"] is False and len(chk_res["violations"]) == 1, chk_res
 
+        subprocess.run(
+            [str(exe), "check", "--update-baseline", "--repo", str(cyc_repo), "--codearch-dir", str(scratch / "baseline_index")],
+            check=True,
+            capture_output=True,
+        )
+        chk_accepted, err = client.call_tool("check", {"repo": str(cyc_repo)})
+        assert not err and chk_accepted["ok"] is True and chk_accepted["violations"] == [], chk_accepted
+        assert chk_accepted["baseline"]["accepted_violations"] == 1, chk_accepted
+        (cyc_repo / ".codearch.baseline.json").unlink()
+
         broken_before, err = client.call_tool("broken_imports", {"repo": str(cyc_repo)})
         assert not err and broken_before["count"] == 0, broken_before
         (cyc_repo / "src" / "db" / "pool.ts").unlink()
