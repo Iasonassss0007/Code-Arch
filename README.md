@@ -1,40 +1,24 @@
 # codearch
 
-Give your AI coding agent a real map of your codebase so it stops guessing with grep.
+`codearch` gives AI coding agents an accurate map of your codebase.
 
-`codearch` runs locally on TypeScript, JavaScript, Vue, Svelte, Python, Go, and Rust repos. Over MCP, it auto-indexes on the first call, refreshes when files change, and keeps its cache outside your repo so `git status` stays clean.
+Agents usually explore code with text search, which misses indirect connections and fills their context with irrelevant files. `codearch` reads the code itself and records how files, packages and API routes connect, including calls from the frontend to the backend. An agent can then ask what depends on a file, or what a change will break, and get a short, exact answer.
 
-## Setup
+It runs entirely on your machine as an MCP server. The index is built on the first question, stays up to date as files change, and is stored outside your repository. TypeScript, JavaScript, Python, Go and Rust projects are supported, along with their common web frameworks.
 
-Auto-configure Claude Code, Cursor, Windsurf, Claude Desktop, or Antigravity:
+## Install
 
 ```sh
 npx -y @iasonas/codearch setup
 ```
 
-Or add it to Claude Code directly:
-
-```sh
-claude mcp add codearch -- npx -y @iasonas/codearch mcp
-```
-
-## What your agent can ask
-
-- **Who imports this file or symbol?** — traces direct, transitive, and re-exported barrel imports (`importers`)
-- **Who uses this package?** — lists every file that imports `lodash`, `yaml` or `serde_json`, before you upgrade or remove it (`importers`)
-- **What does this file depend on?** — lists first-party files it imports (`deps`)
-- **Which frontend files call this backend route?** — connects Django, Flask, FastAPI, Express, Hono, Fastify, Next.js, NestJS, Nuxt, SvelteKit, Go (`net/http`, Gin, Echo, Chi, Fiber), and Rust (Axum, Actix-web, Rocket) routes to frontend callers (`route_callers`)
-- **What breaks if I change this?** — finds affected files, routes, and tests from paths or `git diff` (`impact`)
-- **Are there circular imports?** — finds import cycles across the repo or for one file (`cycles`)
-- **Did I break any layer rules?** — checks import boundaries and cycle limits from `.codearch.toml` (`check`). In a repo that already breaks its rules, `codearch check --update-baseline` accepts today's problems, and later runs fail only on new ones
-- **Did I leave any imports dangling?** — lists first-party imports that point at missing files (`broken_imports`)
-- **Do the frontend and backend still agree?** — lists HTTP calls with no matching route, and routes with no caller found (`api_mismatches`)
+This configures the coding agents it finds on your machine, such as Claude Code and Cursor. You can also use `codearch` from the command line: run `npx -y @iasonas/codearch --help`.
 
 ## Results
 
-Across 26 live tasks on Hono, Next.js Commerce, TypeDI, and paperless-ngx (impact, backend-to-frontend routes, affected tests, import cycles, and barrel symbols), agents with `codearch` scored **94% F1** (**77% exact**) vs **52% F1** (**12% exact**) with grep — reading **79% less context**, using **77% fewer billed tokens**, and making **2.9× fewer tool calls**.
+In 26 tasks on four open-source repositories, agents scored 94% F1 with `codearch` and 52% with grep, and used 77% fewer tokens.
 
-![codearch vs grep accuracy and cost savings](docs/images/agent-quality.svg)
+![Benchmark of codearch and grep: accuracy by task type and cost per task](docs/images/agent-quality.svg)
 
 ## License
 
