@@ -9,6 +9,6 @@
   - Unknown path returns `isError: true` (CLI exit 1), `in_index: false`, and an inline `"error"` string with similar-path suggestions.
   - A package name (`{"path": "lodash"}`) returns the files that import it. A file with the same path wins.
 - **Gotchas:**
-  - Packages are matched by import name, so Python's PyYAML is `yaml`. Submodules answer for the whole package.
+  - Packages are matched by import name, so Python's PyYAML is `yaml`. Submodules answer for the whole package, but only if some file imports that submodule. Any other path is an unknown file.
   - Barrel tracing relies on `cache/symbols.json`; verify cache format matches `cache::FORMAT` after rebuild.
   - Files with zero importers that ARE in the index return `isError: false` (CLI exit 0) with `importers: []` and `"message"`.

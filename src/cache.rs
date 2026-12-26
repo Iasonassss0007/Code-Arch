@@ -22,7 +22,7 @@
 
 use crate::parse::FileParse;
 use crate::types::{FileClass, Language};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 /// Bump when the stored shapes change. A mismatch ignores the store
@@ -59,7 +59,7 @@ use std::path::Path;
 /// client files stay `FileClass::Source`, and `called_names` records `Class.method`.
 /// v17: adds Go (`Language::Go`, `go_package`, `go_imports`, `go_selectors`) and
 /// Rust (`Language::Rust`, `mod`/`use`/`pub use` + Axum/Actix/Rocket routes).
-pub const FORMAT: u32 = 20;
+pub const FORMAT: u32 = 21;
 
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StoredFile {
@@ -191,6 +191,8 @@ pub struct SymbolIndex {
     pub api_gaps: ApiGaps,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub packages: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub package_paths: BTreeSet<String>,
 }
 
 impl SymbolIndex {
