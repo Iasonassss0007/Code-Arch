@@ -141,6 +141,7 @@ impl Server {
             "cycles" => self.call_cycles(id, args),
             "check" => self.call_check(id, args),
             "broken_imports" => self.call_broken_imports(id, args),
+            "api_mismatches" => self.call_api_mismatches(id, args),
             _ => error_reply(Some(id), -32602, &format!("Unknown tool: {name}")),
         }
     }
@@ -487,6 +488,20 @@ impl Server {
             crate::check::answer_broken_imports(&symbols.broken_imports, &analyzed, target.as_deref(), limit, fresh),
         )
     }
+
+    fn call_api_mismatches(&self, id: &serde_json::Value, args: &serde_json::Value) -> serde_json::Value {
+        let limit = match parse_positive_usize(args.get("limit"), "api_mismatches 'limit'") {
+            Ok(v) => v,
+            Err(msg) => return tool_error(id, &msg),
+        };
+        let (repo, dir) = self.resolve_context(args, None);
+        let fresh = freshness::resolve(&repo, &dir, self.refresh);
+        let symbols = match self.load_symbols(&dir, &repo) {
+            Ok(s) => s,
+            Err(e) => return tool_error(id, &missing_index_error(&e, &fresh)),
+        };
+        reply_outcome(id, crate::api_gaps::answer(&symbols.api_gaps, &query::load_routes(&dir), limit, fresh))
+    }
 }
 
 fn parse_positive_usize(val: Option<&serde_json::Value>, label: &str) -> Result<Option<usize>, String> {
@@ -623,6 +638,17 @@ fn tools_list() -> serde_json::Value {
                     "type": "object",
                     "properties": {
                         "path": {"type": "string", "description": "Only imports written in this file."},
+                        "limit": limit_prop,
+                        "repo": repo_prop
+                    }
+                }
+            },
+            {
+                "name": "api_mismatches",
+                "description": "Frontend HTTP calls with no matching backend route (wrong path or HTTP method), and routes with no caller found. Run after changing a route or an API call. A route with no caller found is not proof that it is unused.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
                         "limit": limit_prop,
                         "repo": repo_prop
                     }
@@ -831,7 +857,7 @@ mod tests {
         ]);
         assert_eq!(replies.len(), 8);
         assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
-        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 8);
         assert_eq!(
             replies[1]["result"]["tools"][2]["inputSchema"]["oneOf"],
             serde_json::json!([{"required": ["view"]}, {"required": ["path"]}])

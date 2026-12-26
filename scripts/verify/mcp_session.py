@@ -31,6 +31,7 @@ EXPECTED_TOOLS: dict[str, set[str]] = {
     "cycles": {"path", "include_types", "limit", "repo"},
     "check": {"config", "include_types", "limit", "repo"},
     "broken_imports": {"path", "limit", "repo"},
+    "api_mismatches": {"limit", "repo"},
 }
 
 
@@ -254,7 +255,7 @@ def main() -> int:
         client = McpClient(exe, cache_dir, spawned_pids)
         doctor = run_doctor(exe, client, fx_repo)
 
-        # Drive all 7 tools on real FastAPI fixture
+        # Drive all 8 tools on real FastAPI fixture
         # (a) Cold auto-index via route_callers
         rc_read, err = client.call_tool("route_callers", {"view": "read_items"})
         assert not err, f"route_callers read_items returned error: {rc_read}"
@@ -291,6 +292,11 @@ def main() -> int:
         assert not err
         affected_paths = [x["path"] for x in impact_res["affected_source"]]
         assert "frontend/src/routes/_layout/items.tsx" in affected_paths, impact_res
+
+        gaps, err = client.call_tool("api_mismatches", {})
+        assert not err and [c["path"] for c in gaps["calls_without_route"]] == [
+            "/api/v1/utils/test-email/", "/api/v1/utils/health-check/", "/api/v1/private/users/"
+        ], gaps
 
         # (g) Mid-session edit -> stale -> auto-refresh + impact via git diff!
         new_consumer = fx_repo / "frontend" / "src" / "components" / "Items" / "ExtraReader.tsx"

@@ -756,6 +756,7 @@ pub fn build_symbol_index(inv: &Inventory, parsed: &[FileParse], res: &Resolutio
         incoming,
         type_only_edges,
         broken_imports: broken_imports(inv, parsed, res),
+        api_gaps: Default::default(),
     }
 }
 
@@ -1387,7 +1388,7 @@ pub fn stitch_route_includes_with_edges(
                         } else {
                             route.view.clone()
                         };
-                        round_adds.push((j, Route { segments, view, method: route.method.clone(), shape }));
+                        round_adds.push((j, Route { segments, view, method: route.method.clone(), shape, open: route.open }));
                     }
                 }
             }
@@ -1472,7 +1473,7 @@ fn collect_py_mounted_routes(
                 segments.extend(route.segments.iter().cloned());
                 let mut shape = next_prefix.clone();
                 shape.extend(if route.shape.is_empty() { &route.segments } else { &route.shape }.iter().cloned());
-                state.out.push((*child, Route { segments, view: route.view.clone(), method: route.method.clone(), shape }));
+                state.out.push((*child, Route { segments, view: route.view.clone(), method: route.method.clone(), shape, open: route.open }));
             }
         }
         state.visited.push(*child);
@@ -1552,6 +1553,7 @@ fn add_nextjs_file_routes(inv: &Inventory, parsed: &mut [FileParse]) {
             segments: segs,
             method,
             shape,
+            open: f.rel.contains("[...") || f.rel.contains("[[..."),
         };
         if !p.routes.contains(&route) {
             p.routes.push(route);
@@ -1649,7 +1651,7 @@ fn collect_included_routes(
             let mut shape = next_prefix.clone();
             shape.extend(if route.shape.is_empty() { &route.segments } else { &route.shape }.iter().cloned());
             if state.existing.insert((segments.clone(), route.view.clone())) {
-                state.out.push(Route { segments, view: route.view.clone(), method: route.method.clone(), shape });
+                state.out.push(Route { segments, view: route.view.clone(), method: route.method.clone(), shape, open: route.open });
             }
         }
         state.visited.push(j);
@@ -1874,6 +1876,6 @@ mod tests {
             parsed_py(1, "class TagView:\n    pass\nurlpatterns = [path('tags/', TagView.as_view())]\n"),
         ];
         stitch_route_includes(&inv2, &mut p2, &[]);
-        assert_eq!(p2[0].routes, vec![Route { segments: vec!["api".into(), "tags".into()], view: "TagView".into(), method: None, shape: vec!["api".into(), "tags".into()] }]);
+        assert_eq!(p2[0].routes, vec![Route { segments: vec!["api".into(), "tags".into()], view: "TagView".into(), method: None, shape: vec!["api".into(), "tags".into()], open: false }]);
     }
 }

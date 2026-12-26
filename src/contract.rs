@@ -264,6 +264,7 @@ pub fn route_join_with_imports(inv: &Inventory, parsed: &[FileParse], import_edg
                     }
                     let shape_compatible = if !r.shape.is_empty() && !fc.shape.is_empty() {
                         r_shape_core == fc_shape_core
+                            || r.open
                             || (r.shape.iter().all(|s| s != "*")
                                 && fc.shape.iter().all(|s| s != "*")
                                 && key.iter().all(|k| fc.segments.iter().any(|s| s == k)))

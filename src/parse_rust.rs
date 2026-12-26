@@ -188,6 +188,9 @@ fn visit(
                     visit(recv, src, in_use, inline_mod_depth, scope_prefix, depth + 1, out);
                 }
                 let prev_len = scope_prefix.len();
+                if !nest.prefix_segs.is_empty() {
+                    out.open_prefixes.push(scope_prefix.iter().chain(&nest.prefix_segs).cloned().collect());
+                }
                 scope_prefix.extend(nest.prefix_segs);
                 visit(nest.inner_arg, src, in_use, inline_mod_depth, scope_prefix, depth + 1, out);
                 scope_prefix.truncate(prev_len);
@@ -350,6 +353,7 @@ fn extract_attr_routes_for_fn(func: Node, fn_name: &str, src: &str, out: &mut Fi
                     view: fn_name.to_string(),
                     method,
                     shape,
+                    open: crate::parse::is_open_route(&raw_path) || raw_path.contains("..>"),
                 });
             }
         }
@@ -520,6 +524,7 @@ fn extract_axum_or_actix_route_call(
             view,
             method: http_method,
             shape: base_shape.clone(),
+            open: crate::parse::is_open_route(&raw_path),
         });
     }
 }

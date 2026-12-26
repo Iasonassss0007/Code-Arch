@@ -27,6 +27,7 @@ claude mcp add codearch -- npx -y @iasonas/codearch mcp
 - **Are there circular imports?** — finds import cycles across the repo or for one file (`cycles`)
 - **Did I break any layer rules?** — checks import boundaries and cycle limits from `.codearch.toml` (`check`)
 - **Did I leave any imports dangling?** — lists first-party imports that point at missing files (`broken_imports`)
+- **Do the frontend and backend still agree?** — lists HTTP calls with no matching route, and routes with no caller found (`api_mismatches`)
 
 ## Results
 

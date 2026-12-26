@@ -417,5 +417,6 @@ fn go_route_from_call(
         let verb = http_method.as_deref().unwrap_or("ANY");
         format!("{verb} /{}", segments.join("/"))
     });
-    Some(Route { segments, view, method: http_method, shape })
+    let open = crate::parse::is_open_route(pattern) || (matches!(method_name, "HandleFunc" | "Handle") && pattern.len() > 1 && pattern.ends_with('/'));
+    Some(Route { segments, view, method: http_method, shape, open })
 }
