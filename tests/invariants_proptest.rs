@@ -1378,7 +1378,7 @@ proptest! {
             default_exports: BTreeMap::new(),
             incoming,
             type_only_edges: BTreeMap::new(),
-            broken_imports: Vec::new(), api_gaps: Default::default(), packages: Default::default(),
+            broken_imports: Vec::new(), api_gaps: Default::default(), packages: Default::default(), package_paths: Default::default(),
         };
         let target = &files[target_idx % n];
         let sym = names[sym_idx % 3];

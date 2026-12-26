@@ -22,7 +22,7 @@
 
 use crate::parse::FileParse;
 use crate::types::{FileClass, Language};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 /// Bump when the stored shapes change. A mismatch ignores the store
@@ -191,6 +191,8 @@ pub struct SymbolIndex {
     pub api_gaps: ApiGaps,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub packages: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub package_paths: BTreeSet<String>,
 }
 
 impl SymbolIndex {

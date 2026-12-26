@@ -1873,6 +1873,7 @@ fn importers_answers_for_packages_in_every_language() {
     write_file(&root.join("py/app.py"), "import yaml\nfrom sqlalchemy.orm import Session\n");
     write_file(&root.join("go/go.mod"), "module example.com/demo\n\ngo 1.22\n");
     write_file(&root.join("go/main.go"), "package main\n\nimport \"github.com/gin-gonic/gin\"\n\nfunc main() { gin.Default() }\n");
+    write_file(&root.join("go/api/api.go"), "package api\n\nimport \"github.com/gin-gonic/gin/binding\"\n\nvar X = binding.JSON\n");
     write_file(&root.join("rs/Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
     write_file(&root.join("rs/src/lib.rs"), "use serde_json::Value;\npub fn f(_: Value) {}\n");
     query(root, &["importers", "web/page.ts", "--refresh"]);
@@ -1884,13 +1885,16 @@ fn importers_answers_for_packages_in_every_language() {
         ("node:fs", "web/dates.ts"),
         ("yaml", "py/app.py"),
         ("sqlalchemy.orm", "py/app.py"),
-        ("github.com/gin-gonic/gin", "go/main.go"),
+        ("github.com/gin-gonic/gin/binding", "go/api/api.go"),
         ("serde-json", "rs/src/lib.rs"),
     ] {
         assert_eq!(users(name, "1"), vec![path], "{name}");
     }
     assert_eq!(users("date-fns", "2"), vec!["web/dates.ts", "web/page.ts"]);
-    assert_eq!(query(root, &["importers", "lodash.get"]).status.code(), Some(1));
+    assert_eq!(users("github.com/gin-gonic/gin", "1"), vec!["go/api/api.go", "go/main.go"]);
+    for wrong_path in ["lodash.get", "lodash/nope", "lodash.ts", "yaml.py", "yaml.config.ts", "github.com/gin-gonic/gin/render"] {
+        assert_eq!(query(root, &["importers", wrong_path]).status.code(), Some(1), "{wrong_path}");
+    }
     let symbol = query(root, &["importers", "date-fns", "--symbol", "format"]);
     assert_eq!(symbol.status.code(), Some(2));
     assert!(stderr_text(&symbol).contains("is a package"), "{}", stderr_text(&symbol));
