@@ -580,6 +580,7 @@ impl Baseline {
 pub fn apply_baseline(mut report: CheckReport, baseline: &Baseline, cycle_graph: &ImportMap) -> CheckReport {
     let found: BTreeSet<AcceptedViolation> = report.violations.iter().map(accepted).collect();
     let mut fixed = baseline.violations.difference(&found).count();
+    let violations_before = report.violations.len();
     report.violations.retain(|v| !baseline.violations.contains(&accepted(v)));
 
     let is_accepted = |cycle: &&Vec<String>| cycle.windows(2).all(|pair| baseline.accepts_import(&pair[0], &pair[1]));
@@ -592,7 +593,7 @@ pub fn apply_baseline(mut report: CheckReport, baseline: &Baseline, cycle_graph:
     }
     report.cycle_limit_exceeded &= !report.cycles.is_empty();
     report.ok = report.violations.is_empty() && !report.cycle_limit_exceeded;
-    report.baseline = Some(BaselineSummary { accepted_violations: found.len() - report.violations.len(), accepted_cycles, fixed });
+    report.baseline = Some(BaselineSummary { accepted_violations: violations_before - report.violations.len(), accepted_cycles, fixed });
     report
 }
 

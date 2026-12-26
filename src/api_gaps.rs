@@ -1,7 +1,7 @@
 use crate::cache::{ApiGaps, UnmatchedCall};
 use crate::freshness::Freshness;
 use crate::inventory::Inventory;
-use crate::parse::{FileParse, FrontendCall, Route, route_shape};
+use crate::parse::{FileParse, FrontendCall, route_shape};
 use crate::query::{LookupOutcome, RouteMap};
 use crate::types::FileClass;
 use std::collections::{BTreeSet, HashSet};
@@ -20,6 +20,15 @@ struct KnownRoute<'a> {
     open: bool,
 }
 
+impl KnownRoute<'_> {
+    fn accepts(&self, method: Option<&str>) -> bool {
+        match (self.method, method) {
+            (Some(own), Some(asked)) => own == asked || (own == "GET" && asked == "HEAD"),
+            _ => true,
+        }
+    }
+}
+
 struct CallPath {
     shapes: [Vec<String>; 2],
     base: Option<String>,
@@ -27,44 +36,47 @@ struct CallPath {
 
 pub fn find(inv: &Inventory, parsed: &[FileParse]) -> ApiGaps {
     let sources = || parsed.iter().filter(|p| inv.get(p.file).class != FileClass::Test);
-    let mounts: HashSet<&[String]> = parsed.iter().flat_map(|p| &p.router_mounts).map(|m| m.segments.as_slice()).collect();
     let mut routes: Vec<KnownRoute<'_>> = sources()
-        .flat_map(|p| p.routes.iter().filter(|r| !is_unmounted_copy(r, &p.routes, &mounts)))
+        .flat_map(|p| &p.routes)
         .map(|r| KnownRoute { shape: if r.shape.is_empty() { &r.segments } else { &r.shape }, method: r.method.as_deref(), open: r.open })
         .collect();
     if routes.is_empty() {
         return ApiGaps::default();
     }
-    let open_prefixes: Vec<&[String]> = sources()
-        .flat_map(|p| {
-            let includes = p.includes.iter().map(|i| &i.segments);
-            includes.chain(p.router_mounts.iter().map(|m| &m.segments)).chain(&p.open_prefixes)
-        })
-        .map(Vec::as_slice)
-        .filter(|prefix| !prefix.is_empty() && !routes.iter().any(|r| r.shape.windows(prefix.len()).any(|w| w == *prefix)))
-        .collect();
-    routes.extend(open_prefixes.into_iter().map(|shape| KnownRoute { shape, method: None, open: true }));
+    let prefixes = sources().flat_map(|p| {
+        let includes = p.includes.iter().map(|i| (i.prefix.as_slice(), i.external));
+        let mounts = p.router_mounts.iter().map(|m| (m.prefix.as_slice(), m.external));
+        includes.chain(mounts).chain(p.open_prefixes.iter().map(|o| (o.prefix.as_slice(), o.external)))
+    });
+    let (shared, unread): (Vec<_>, Vec<_>) = prefixes
+        .filter(|(prefix, _)| !prefix.is_empty())
+        .partition(|(prefix, _)| routes.iter().any(|r| r.shape.windows(prefix.len()).any(|w| w == *prefix)));
+    let shared_with_unread_router: Vec<&[String]> = shared.into_iter().filter(|(_, external)| *external).map(|(prefix, _)| prefix).collect();
+    routes.extend(unread.into_iter().map(|(shape, _)| KnownRoute { shape, method: None, open: true }));
 
     let calls: Vec<(&str, &FrontendCall, CallPath)> = sources()
         .flat_map(|p| p.frontend_calls.iter().map(|c| (inv.get(p.file).rel.as_str(), c)))
-        .filter_map(|(file, call)| call_path(&call.raw).map(|path| (file, call, path)))
+        .filter_map(|(file, call)| call_path(call).map(|path| (file, call, path)))
         .collect();
     let candidates: Vec<Vec<&KnownRoute<'_>>> =
         calls.iter().map(|(_, _, path)| routes.iter().filter(|r| path.shapes.iter().any(|s| path_matches(s, r.shape, r.open))).collect()).collect();
-    let backend_bases: HashSet<&str> =
-        calls.iter().zip(&candidates).filter(|(_, hits)| !hits.is_empty()).filter_map(|((_, _, path), _)| path.base.as_deref()).collect();
+    let backend_bases: HashSet<&str> = calls
+        .iter()
+        .zip(&candidates)
+        .filter(|((_, call, path), hits)| hits.iter().any(|r| r.accepts(call.method.as_deref()) && names_part_of(&path.shapes[0], r.shape)))
+        .filter_map(|((_, _, path), _)| path.base.as_deref())
+        .collect();
     let any_open = routes.iter().any(|r| r.open);
 
     let mut gaps = ApiGaps { has_routes: true, ..Default::default() };
     for ((file, call, path), hits) in calls.iter().zip(&candidates) {
         let accepted: BTreeSet<&str> = hits.iter().filter_map(|r| r.method).collect();
-        let method_ok = hits.iter().any(|r| r.method.is_none())
-            || call.method.as_deref().is_none_or(|m| accepted.contains(m) || (m == "HEAD" && accepted.contains("GET")));
-        if !hits.is_empty() && method_ok {
+        if hits.iter().any(|r| r.accepts(call.method.as_deref())) {
             continue;
         }
         let base_is_uncertain = |b: &str| !backend_bases.contains(b) || (any_open && b.starts_with("this."));
-        let unchecked = hits.is_empty() && path.base.as_deref().is_some_and(base_is_uncertain);
+        let below_unread_router = || shared_with_unread_router.iter().any(|prefix| path.shapes.iter().any(|s| path_matches(s, prefix, true)));
+        let unchecked = path.base.as_deref().is_some_and(base_is_uncertain) || (hits.is_empty() && below_unread_router());
         let list = if unchecked { &mut gaps.unchecked_calls } else { &mut gaps.unmatched_calls };
         list.push(UnmatchedCall {
             file: file.to_string(),
@@ -81,23 +93,31 @@ pub fn find(inv: &Inventory, parsed: &[FileParse]) -> ApiGaps {
     gaps
 }
 
-fn is_unmounted_copy(route: &Route, siblings: &[Route], mounts: &HashSet<&[String]>) -> bool {
-    siblings.iter().any(|other| {
-        other.method == route.method
-            && other.shape.len() > route.shape.len()
-            && other.shape.ends_with(&route.shape)
-            && mounts.contains(&other.shape[..other.shape.len() - route.shape.len()])
-    })
+fn is_other_host(host: &str) -> bool {
+    !host.starts_with(HOLE) && !LOCAL_HOSTS.iter().any(|h| host.starts_with(h))
 }
 
-fn call_path(raw: &str) -> Option<CallPath> {
-    let (text, first_expr) = punch_holes(raw.trim().trim_matches('`'));
+fn client_base(client: &str) -> Option<String> {
+    let (text, _) = punch_holes(client);
+    match text.split_once("://") {
+        Some((scheme, rest)) => {
+            let host = rest.split('/').next().unwrap_or_default();
+            (scheme.contains(HOLE) || !is_other_host(host)).then(|| host.to_string())
+        }
+        None => Some(client.to_string()),
+    }
+}
+
+fn call_path(call: &FrontendCall) -> Option<CallPath> {
+    let (text, first_expr) = punch_holes(call.raw.trim().trim_matches('`'));
     let mut path = text.split(['?', '#']).next().unwrap_or_default();
+    let mut local_origin = None;
     if let Some((scheme, rest)) = path.split_once("://") {
         let host = rest.split('/').next().unwrap_or_default();
-        if !scheme.contains(HOLE) && !host.starts_with(HOLE) && !LOCAL_HOSTS.iter().any(|h| host.starts_with(h)) {
+        if !scheme.contains(HOLE) && is_other_host(host) {
             return None;
         }
+        local_origin = Some(host.to_string());
         path = &rest[host.len()..];
     } else if path.starts_with("//") || path.split('/').next().is_some_and(|head| head.contains(':') && head.len() > 1 && !head.starts_with(':')) {
         return None;
@@ -105,6 +125,10 @@ fn call_path(raw: &str) -> Option<CallPath> {
     let base = if let Some(rest) = path.strip_prefix(HOLE) {
         path = rest;
         first_expr
+    } else if local_origin.is_some() {
+        local_origin
+    } else if let Some(client) = &call.client {
+        Some(client_base(client)?)
     } else {
         (!path.starts_with('/')).then(String::new)
     };
@@ -173,17 +197,26 @@ fn shares_literal(call: &[String], route: &[String]) -> bool {
     call.iter().zip(route).any(|(c, r)| c != WILDCARD && c.eq_ignore_ascii_case(r))
 }
 
+fn names_part_of(call: &[String], route: &[String]) -> bool {
+    call.iter().any(|c| c != WILDCARD && route.iter().any(|r| c.eq_ignore_ascii_case(r)))
+}
+
 fn call_line(call: &UnmatchedCall) -> String {
     let verb = call.method.as_deref().unwrap_or("ANY");
     let hint = if call.accepts.is_empty() { String::new() } else { format!("  (route accepts {})", call.accepts.join(", ")) };
     format!("  {}:{}  {verb} {}{hint}\n", call.file, call.line, call.path)
 }
 
+fn full_paths(paths: &[String]) -> Vec<&str> {
+    let is_tail = |path: &str| paths.iter().any(|other| other.strip_suffix(path).is_some_and(|head| head.ends_with('/')));
+    paths.iter().map(String::as_str).filter(|path| !is_tail(path)).collect()
+}
+
 pub fn answer(gaps: &ApiGaps, routes: &RouteMap, limit: Option<usize>, fresh: Freshness) -> LookupOutcome {
     let calls = &gaps.unmatched_calls;
-    let uncalled: Vec<(&str, &str, &[String])> = routes
+    let uncalled: Vec<(&str, &str, Vec<&str>)> = routes
         .iter()
-        .flat_map(|(view, entries)| entries.iter().filter(|e| e.callers.is_empty()).map(move |e| (view.as_str(), e.file.as_str(), e.routes.as_slice())))
+        .flat_map(|(view, entries)| entries.iter().filter(|e| e.callers.is_empty()).map(move |e| (view.as_str(), e.file.as_str(), full_paths(&e.routes))))
         .collect();
     let shown_calls = &calls[..limit.unwrap_or(calls.len()).min(calls.len())];
     let shown_routes = &uncalled[..limit.unwrap_or(uncalled.len()).min(uncalled.len())];
@@ -219,7 +252,7 @@ pub fn answer(gaps: &ApiGaps, routes: &RouteMap, limit: Option<usize>, fresh: Fr
         }
     }
     if !unchecked.is_empty() {
-        text.push_str(&format!("Calls not checked, because their base URL may point elsewhere ({}):\n", unchecked.len()));
+        text.push_str(&format!("Calls not checked, because another server or router may answer them ({}):\n", unchecked.len()));
         shown_unchecked.iter().for_each(|c| text.push_str(&call_line(c)));
     }
     if truncated {

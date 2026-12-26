@@ -2,8 +2,8 @@
 //! scoped paths, symbols, and HTTP routes (Axum, Actix-web, Rocket).
 
 use crate::parse::{
-    FileParse, ImportBinding, Route, RouterMount, normalize_http_method, normalize_url,
-    route_segments, route_shape,
+    FileParse, ImportBinding, OpenPrefix, Route, RouterMount, literal_segments, normalize_http_method,
+    normalize_url, route_segments, route_shape,
 };
 use crate::types::{RawRef, Symbol, SymbolKind};
 use tree_sitter::Node;
@@ -188,10 +188,10 @@ fn visit(
                     visit(recv, src, in_use, inline_mod_depth, scope_prefix, depth + 1, out);
                 }
                 let prev_len = scope_prefix.len();
-                if !nest.prefix_segs.is_empty() {
-                    out.open_prefixes.push(scope_prefix.iter().chain(&nest.prefix_segs).cloned().collect());
+                if !nest.prefix_shape.is_empty() {
+                    out.open_prefixes.push(OpenPrefix { prefix: scope_prefix.iter().chain(&nest.prefix_shape).cloned().collect(), external: false });
                 }
-                scope_prefix.extend(nest.prefix_segs);
+                scope_prefix.extend(nest.prefix_shape);
                 visit(nest.inner_arg, src, in_use, inline_mod_depth, scope_prefix, depth + 1, out);
                 scope_prefix.truncate(prev_len);
                 return;
@@ -400,7 +400,7 @@ fn rust_call_args(call: Node) -> Vec<Node> {
 }
 
 struct NestInfo<'a> {
-    prefix_segs: Vec<String>,
+    prefix_shape: Vec<String>,
     receiver: Option<Node<'a>>,
     inner_arg: Node<'a>,
     mount: Option<RouterMount>,
@@ -427,8 +427,8 @@ fn axum_or_actix_nest<'a>(call: Node<'a>, src: &str) -> Option<NestInfo<'a>> {
     if !raw.starts_with('/') {
         return None;
     }
-    let prefix_segs = route_segments(&raw);
-    if prefix_segs.is_empty() {
+    let prefix_shape = crate::parse::prefix_shape(&raw);
+    if prefix_shape.is_empty() {
         return None;
     }
     if method == "scope" {
@@ -436,11 +436,12 @@ fn axum_or_actix_nest<'a>(call: Node<'a>, src: &str) -> Option<NestInfo<'a>> {
     }
     let inner_arg = *args.get(1)?;
     let mount = rust_mount_target(inner_arg, src).map(|target| RouterMount {
-        segments: prefix_segs.clone(),
+        prefix: prefix_shape.clone(),
         target,
+        external: false,
         prefix_const: None,
     });
-    Some(NestInfo { prefix_segs, receiver, inner_arg, mount })
+    Some(NestInfo { prefix_shape, receiver, inner_arg, mount })
 }
 
 fn rust_mount_target(arg: Node, src: &str) -> Option<String> {
@@ -492,20 +493,18 @@ fn extract_axum_or_actix_route_call(
     if !raw_path.starts_with('/') {
         return;
     }
-    let mut base_segs = scope_prefix.to_vec();
     let mut base_shape = scope_prefix.to_vec();
     // Also pick up enclosing Actix `web::scope("/api/v1").route(...)` receiver chain!
     if let Some(recv) = func.child_by_field_name("value") {
         let mut chain_prefix = Vec::new();
         collect_actix_scope_chain(recv, src, &mut chain_prefix);
         if !chain_prefix.is_empty() {
-            chain_prefix.extend(base_segs);
-            base_segs = chain_prefix.clone();
+            chain_prefix.extend(base_shape);
             base_shape = chain_prefix;
         }
     }
-    base_segs.extend(route_segments(&raw_path));
     base_shape.extend(route_shape(&raw_path));
+    let base_segs = literal_segments(&base_shape);
     if base_segs.is_empty() && !raw_path.starts_with('/') {
         return;
     }
@@ -541,13 +540,13 @@ fn collect_actix_scope_chain(node: Node, src: &str, out: &mut Vec<String>) {
         if func.child_by_field_name("field").and_then(|f| node_text(f, src)) == Some("scope")
             && let Some(raw) = rust_call_args(node).first().and_then(|a| rust_string_value(*a, src))
         {
-            out.extend(route_segments(&raw));
+            out.extend(crate::parse::prefix_shape(&raw));
         }
     } else if func.kind() == "scoped_identifier"
         && func.child_by_field_name("name").and_then(|n| node_text(n, src)) == Some("scope")
         && let Some(raw) = rust_call_args(node).first().and_then(|a| rust_string_value(*a, src))
     {
-        out.extend(route_segments(&raw));
+        out.extend(crate::parse::prefix_shape(&raw));
     }
 }
 

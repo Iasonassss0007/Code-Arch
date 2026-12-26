@@ -786,14 +786,19 @@ pub fn answer_importers_limited(
 
 pub fn package_as_target(symbols: &SymbolIndex, raw: &str) -> Option<(String, Vec<String>)> {
     let raw = raw.trim();
-    let mut names = vec![raw.to_string(), raw.replace('-', "_")];
-    if crate::types::Language::from_path(Path::new(raw)).is_none() {
-        names.push(crate::resolve::package_name(raw));
+    let is_below = |path: &str, separators: &[char]| path.strip_prefix(raw).is_some_and(|rest| rest.starts_with(separators));
+    for name in [raw.to_string(), raw.replace('-', "_")] {
+        let subpackages = symbols.packages.iter().filter(|(path, _)| !raw.starts_with('@') && is_below(path, &['/']));
+        let files: BTreeSet<&String> = symbols.packages.get(&name).into_iter().chain(subpackages.map(|(_, files)| files)).flatten().collect();
+        if !files.is_empty() {
+            return Some((name, files.into_iter().cloned().collect()));
+        }
     }
-    let python_module = raw.split('.').next().unwrap_or(raw);
-    let python_users = symbols.packages.get(python_module).filter(|files| files.iter().any(|f| f.ends_with(".py")));
-    let exact = names.into_iter().find_map(|name| symbols.packages.get(&name).map(|files| (name.clone(), files.clone())));
-    exact.or_else(|| python_users.map(|files| (python_module.to_string(), files.clone())))
+    if !symbols.package_paths.iter().any(|path| path == raw || is_below(path, &['/', '.'])) {
+        return None;
+    }
+    let names = [crate::resolve::package_name(raw), raw.split('.').next().unwrap_or(raw).to_string()];
+    names.into_iter().find_map(|name| symbols.packages.get(&name).map(|files| (name.clone(), files.clone())))
 }
 
 pub fn symbol_needs_a_file(package: &str) -> String {
@@ -1691,7 +1696,7 @@ mod tests {
             vec![SymbolEdge { from: "src/Page.tsx".into(), imported: "Btn".into(), exported: None }],
         );
 
-        let symbols = SymbolIndex { version: crate::cache::FORMAT, default_exports, incoming, type_only_edges: BTreeMap::new(), broken_imports: Vec::new(), api_gaps: Default::default(), packages: Default::default() };
+        let symbols = SymbolIndex { version: crate::cache::FORMAT, default_exports, incoming, type_only_edges: BTreeMap::new(), broken_imports: Vec::new(), api_gaps: Default::default(), packages: Default::default(), package_paths: Default::default() };
 
         let hits = symbol_importers(&symbols, "src/auth/token.ts", "signToken", None);
         assert_eq!(
