@@ -791,6 +791,14 @@ pub fn lost_python_imports(
         folder.is_some_and(|folder| current.files.iter().any(|f| f.language.is_python() && f.rel.starts_with(folder)))
     };
 
+    let installed = crate::profile::InstalledPython::read(&inv.root, package_dirs);
+    let is_replaced_by_package = |module: &str, old: FileId| {
+        let (rel, top) = (&inv.get(old).rel, module.split('.').next().unwrap_or(module));
+        let folder = rel.match_indices('/').map(|(end, _)| &rel[..=end]).find(|folder| folder.trim_end_matches('/').rsplit('/').next() == Some(top));
+        let is_still_local = folder.is_some_and(|folder| current.files.iter().any(|f| f.language.is_python() && f.rel.starts_with(folder)));
+        !top.is_empty() && !is_still_local && installed.provides(module)
+    };
+
     let mut lost = Vec::new();
     for p in parsed.iter().filter(|p| inv.get(p.file).language.is_python() && !is_deleted(p.file)) {
         let (file, dir) = (&inv.get(p.file).rel, inv.get(p.file).dir());
@@ -799,6 +807,9 @@ pub fn lost_python_imports(
             let spec = import.specifier.strip_prefix(DJANGO_INCLUDE_MARKER).unwrap_or(&import.specifier);
             let Some(old) = find(spec, dir, &before).filter(|id| is_deleted(*id)) else { continue };
             if is_still_a_package(old) || find(spec, dir, &after).is_some() {
+                continue;
+            }
+            if is_replaced_by_package(if is_member { split_python_member(spec).0 } else { spec }, old) {
                 continue;
             }
             if is_member {

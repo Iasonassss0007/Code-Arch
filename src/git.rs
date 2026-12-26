@@ -313,7 +313,7 @@ pub fn changed_files(root: &Path, base: Option<&str>) -> Result<Vec<String>, Str
 
     let mut paths = Vec::new();
     if base.is_some() {
-        paths.extend(parse_name_only(&name_only(&comparison_revision(root, base))?));
+        paths.extend(parse_name_only(&name_only(&comparison_revision(root, base)?)?));
     } else {
         match name_only("HEAD") {
             Ok(out) => paths.extend(parse_name_only(&out)),
@@ -356,18 +356,21 @@ fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn comparison_revision(root: &Path, base: Option<&str>) -> String {
+fn comparison_revision(root: &Path, base: Option<&str>) -> Result<String, String> {
     let Some(base) = base else {
-        return "HEAD".to_string();
+        return Ok("HEAD".to_string());
     };
-    match run_git(root, &["merge-base", base, "HEAD"]) {
+    if base.starts_with('-') {
+        return Err(format!("base must be a git ref, not an option: '{base}'"));
+    }
+    Ok(match run_git(root, &["merge-base", base, "HEAD"]) {
         Ok(merge_base) if !merge_base.trim().is_empty() => merge_base.trim().to_string(),
         _ => base.to_string(),
-    }
+    })
 }
 
 pub fn previous_contents(root: &Path, base: Option<&str>, paths: &[String]) -> HashMap<String, String> {
-    let revision = comparison_revision(root, base);
+    let Ok(revision) = comparison_revision(root, base) else { return HashMap::new() };
     let requests: String = paths.iter().map(|p| format!("{revision}:./{p}\n")).collect();
     let output = batch_cat_file(root, requests).unwrap_or_default();
 
@@ -674,6 +677,12 @@ mod tests {
 
         assert_eq!(changed_files(&tmp, None).unwrap(), vec!["src/new.ts"]);
         assert_eq!(changed_files(&tmp, Some("main")).unwrap(), vec!["src/a.ts", "src/new.ts"]);
+
+        std::fs::write(tmp.join("victim.txt"), "keep me").unwrap();
+        let option = format!("--output={}", tmp.join("victim.txt").display());
+        assert!(changed_files(&tmp, Some(&option)).unwrap_err().contains("not an option"));
+        assert!(previous_contents(&tmp, Some(&option), &["src/a.ts".to_string()]).is_empty());
+        assert_eq!(std::fs::read_to_string(tmp.join("victim.txt")).unwrap(), "keep me");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

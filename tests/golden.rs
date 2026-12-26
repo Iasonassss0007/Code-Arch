@@ -2024,6 +2024,45 @@ fn broken_imports_finds_deleted_python_modules() {
     assert_eq!(query(root, &["broken-imports", "--base", "nope"]).status.code(), Some(2));
 }
 
+#[test]
+fn broken_imports_skips_python_modules_replaced_by_packages() {
+    let scratch = Scratch::new("replaced-python");
+    let root = &scratch.path;
+    let modules = ["six.py", "tomllib.py", "gone.py", "platform/__init__.py", "platform/db.py", "platform/kept.py", "yaml/__init__.py", "yaml/nodes.py"];
+    for module in modules {
+        write_file(&root.join(module), "X = 1\n");
+    }
+    write_file(&root.join("job.py"), "import six\nimport tomllib\nimport gone\nfrom platform.db import X\nfrom yaml import nodes\nimport yaml.nodes\n");
+    commit_all(root);
+    write_file(&root.join("requirements.txt"), "six==1.16\nPyYAML>=6\n");
+    for module in modules.iter().filter(|m| !m.starts_with("platform") || m.ends_with("db.py")) {
+        std::fs::remove_file(root.join(module)).expect("remove");
+    }
+    let val = json_of(&query(root, &["broken-imports", "--refresh", "--json"]));
+    assert_eq!(
+        val["broken"],
+        serde_json::json!([{"file": "job.py", "line": 3, "specifier": "gone"}, {"file": "job.py", "line": 4, "specifier": "platform.db"}]),
+        "{val}"
+    );
+}
+
+#[test]
+fn base_that_is_a_git_option_is_refused() {
+    let scratch = Scratch::new("base-option");
+    let root = &scratch.path;
+    write_file(&root.join("a.py"), "X = 1\n");
+    write_file(&root.join("victim.txt"), "keep me");
+    commit_all(root);
+    write_file(&root.join("a.py"), "X = 2\n");
+    let option = format!("--base=--output={}", root.join("victim.txt").display());
+    for command in ["broken-imports", "impact"] {
+        let out = query(root, &[command, "--refresh", &option]);
+        assert_eq!(out.status.code(), Some(2), "{command}");
+        assert!(stderr_text(&out).contains("must be a git ref"), "{command}: {}", stderr_text(&out));
+        assert_eq!(std::fs::read_to_string(root.join("victim.txt")).expect("victim"), "keep me", "{command}");
+    }
+}
+
 fn api_report(name: &str, files: &[(&str, &str)]) -> (serde_json::Value, Vec<String>, Vec<String>) {
     let scratch = Scratch::new(&format!("api-{name}"));
     for (path, text) in files {

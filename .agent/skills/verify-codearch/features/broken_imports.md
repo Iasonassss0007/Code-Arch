@@ -10,5 +10,6 @@
 - **Gotchas:**
   - It checks files, not names: importing a missing export from an existing file is not reported.
   - A deleted Python module (`import helper`, `from pkg import member`) is found through git: against the last commit, or against `base` once the deletion is committed. Without git, or for an older deletion, it looks like a third-party package and is not reported.
+  - A deleted module whose name is now in the standard library or in the project's Python dependencies is not reported, because the import finds the package.
   - `from pkg import member` is not reported if `pkg/__init__.py` can define `member` itself.
   - Imports of gitignored generated files are reported, because the index does not see those files.
